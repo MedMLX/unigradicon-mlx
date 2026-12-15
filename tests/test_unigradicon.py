@@ -1,0 +1,219 @@
+"""Contract and numerical tests for uniGradICON / multiGradICON MLX."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+from medmlx_core.errors import AssetNotReadyError, InvalidInputError
+from medmlx_core.runtime import import_mlx
+from medmlx_core.volumes import write_volume
+from mlx import nn
+
+from unigradicon_mlx.medmlx import (
+    preprocess_intensity,
+    resample_on_fixed_grid,
+    run_multigradicon,
+    run_unigradicon,
+)
+from unigradicon_mlx.model import TallUNet2, pad_or_crop_channels, polyphase_conv_transpose3d
+from unigradicon_mlx.ops import (
+    avg_pool3d_ceil2,
+    grid_sample_3d_border,
+    identity_grid_3d,
+    trilinear_resize_3d,
+    trilinear_upsample_2x,
+)
+
+mx = import_mlx()
+
+
+def test_identity_grid_and_grid_sample_border() -> None:
+    """Identity sampling reproduces the input and out-of-bounds coordinates clamp to border."""
+    vol = mx.array(np.arange(24, dtype=np.float32).reshape(1, 2, 3, 4, 1))
+    grid = identity_grid_3d((2, 3, 4))
+    sampled = grid_sample_3d_border(vol, grid, mode="bilinear")
+    mx.eval(sampled)
+    np.testing.assert_allclose(
+        np.asarray(sampled, dtype=np.float32), np.asarray(vol, dtype=np.float32), atol=1e-6
+    )
+
+    # Coordinate (-1, -1, -1) clamps to (0, 0, 0); (2, 2, 2) clamps to (1, 2, 3).
+    far_grid = mx.array(np.array([[[[[-1.0, -1.0, -1.0], [2.0, 2.0, 2.0]]]]], dtype=np.float32))
+    clamped = grid_sample_3d_border(vol, far_grid, mode="bilinear")
+    mx.eval(clamped)
+    np.testing.assert_allclose(
+        np.asarray(clamped, dtype=np.float32).ravel(), [0.0, 23.0], atol=1e-6
+    )
+
+    nearest = grid_sample_3d_border(vol, far_grid, mode="nearest")
+    mx.eval(nearest)
+    np.testing.assert_allclose(
+        np.asarray(nearest, dtype=np.float32).ravel(), [0.0, 23.0], atol=1e-6
+    )
+
+
+def test_avg_pool3d_ceil2_and_trilinear_ops() -> None:
+    """Ceil-mode 2x2x2 average pooling handles odd sizes and matches partial-window averaging."""
+    x = mx.ones((1, 5, 5, 5, 2), dtype=mx.float32) * 3.0
+    pooled = avg_pool3d_ceil2(x)
+    mx.eval(pooled)
+    assert pooled.shape == (1, 3, 3, 3, 2)
+    np.testing.assert_allclose(np.asarray(pooled, dtype=np.float32), 3.0, atol=1e-6)
+
+    # Single-voxel corner check for exact count_include_pad=False divisor on odd edge.
+    ramp = mx.array(np.arange(27, dtype=np.float32).reshape(1, 3, 3, 3, 1))
+    p = avg_pool3d_ceil2(ramp)
+    mx.eval(p)
+    assert p.shape == (1, 2, 2, 2, 1)
+    assert float(np.asarray(p, dtype=np.float32)[0, 1, 1, 1, 0]) == pytest.approx(26.0, abs=1e-6)
+
+    up = trilinear_upsample_2x(p)
+    mx.eval(up)
+    assert up.shape == (1, 4, 4, 4, 1)
+
+    resized = trilinear_resize_3d(x, (4, 6, 8), align_corners=True)
+    mx.eval(resized)
+    assert resized.shape == (1, 4, 6, 8, 2)
+    np.testing.assert_allclose(np.asarray(resized, dtype=np.float32), 3.0, atol=1e-6)
+
+
+def test_pad_or_crop_channels_matches_icon_leading_pad() -> None:
+    """Channel padding prepends zeros on the leading side to match ICON's pad_or_crop."""
+    x = mx.ones((1, 2, 2, 2, 3), dtype=mx.float32)
+    padded = pad_or_crop_channels(x, 5)
+    cropped = pad_or_crop_channels(x, 2)
+    mx.eval(padded, cropped)
+    assert padded.shape == (1, 2, 2, 2, 5)
+    np.testing.assert_array_equal(np.asarray(padded, dtype=np.float32)[..., :2], 0.0)
+    np.testing.assert_array_equal(np.asarray(padded, dtype=np.float32)[..., 2:], 1.0)
+    assert cropped.shape == (1, 2, 2, 2, 2)
+
+
+def test_preprocess_intensity_ct_and_mri() -> None:
+    """CT maps [-1000, 1000] to [0, 1]; MRI maps [min, p99] to [0, 1]; constants are rejected."""
+    ct = np.array([[[-2000.0, -1000.0, 0.0, 1000.0, 3000.0]]], dtype=np.float32)
+    np.testing.assert_allclose(
+        preprocess_intensity(ct, "ct").ravel(),
+        [0.0, 0.0, 0.5, 1.0, 1.0],
+        atol=1e-6,
+    )
+    mri = np.linspace(10.0, 110.0, 101, dtype=np.float32).reshape(1, 1, 101)
+    norm_mri = preprocess_intensity(mri, "mri")
+    assert float(norm_mri.min()) == pytest.approx(0.0, abs=1e-6)
+    assert float(norm_mri.max()) == pytest.approx(1.0, abs=1e-6)
+    with pytest.raises(InvalidInputError, match="constant"):
+        preprocess_intensity(np.ones((2, 2, 2), dtype=np.float32), "mri")
+    with pytest.raises(InvalidInputError, match="constant"):
+        preprocess_intensity(np.full((2, 2, 2), -3000.0, dtype=np.float32), "ct")
+
+
+def test_polyphase_conv_transpose_matches_mlx() -> None:
+    """The polyphase decoder upsampling equals MLX's own ConvTranspose3d(k=4, s=2, p=1)."""
+    mx.random.seed(0)
+    layer = nn.ConvTranspose3d(3, 5, kernel_size=4, stride=2, padding=1)
+    x = mx.random.normal((1, 5, 6, 7, 3))
+    expected = layer(x)
+    actual = polyphase_conv_transpose3d(layer, x)
+    mx.eval(expected, actual)
+    assert actual.shape == expected.shape == (1, 10, 12, 14, 5)
+    np.testing.assert_allclose(
+        np.asarray(actual, dtype=np.float32), np.asarray(expected, dtype=np.float32), atol=1e-5
+    )
+
+
+def test_tallunet2_small_forward_shape() -> None:
+    """TallUNet2 handles odd spatial dimensions through 5 residual down/up stages."""
+    net = TallUNet2()
+    a = mx.zeros((1, 17, 17, 17, 1), dtype=mx.float32)
+    b = mx.zeros((1, 17, 17, 17, 1), dtype=mx.float32)
+    out = net(a, b)
+    mx.eval(out)
+    assert out.shape == (1, 17, 17, 17, 3)
+
+
+def test_resample_follows_upstream_extent_aligned_map() -> None:
+    """Fixed voxels land where upstream's composed ITK transform puts them on the moving grid.
+
+    A uniform one-voxel network shift along z pushes the last fixed slice past the moving
+    extent, where ITK's ResampleImageFilter writes 0.
+    """
+    network = (4, 5, 6)
+    moving_shape = (6, 7, 9)
+    fixed_shape = (3, 4, 5)
+    grid = np.stack(
+        np.meshgrid(*(np.arange(n) / (n - 1) for n in network), indexing="ij"), axis=-1
+    ).astype(np.float32)
+    grid[..., 0] += 1.0 / (network[0] - 1)
+    phi = mx.array(grid[None])
+
+    mz, my, mx_ = np.meshgrid(*(np.arange(n) for n in moving_shape), indexing="ij")
+    moving = (1.0 + mz + 10.0 * my + 100.0 * mx_).astype(np.float32)
+    labels = ((7 * mz + 3 * my + mx_) % 5).astype(np.float32)
+    moving_affine = np.diag([2.0, 1.0, 0.5, 1.0])
+    moving_affine[:3, 3] = [-4.0, 3.0, 10.0]
+    fixed_affine = np.diag([1.5, 1.5, 3.0, 1.0])
+    fixed_affine[:3, 3] = [1.0, -2.0, 0.0]
+
+    warped, warped_labels, field, mean_mm, max_mm = resample_on_fixed_grid(
+        phi, moving, labels, fixed_shape, moving_affine, fixed_affine
+    )
+
+    shift = (1.0, 0.0, 0.0)
+    index = np.meshgrid(*(np.arange(n, dtype=np.float64) for n in fixed_shape), indexing="ij")
+    moving_index = [
+        (moving_shape[a] / network[a])
+        * ((network[a] / fixed_shape[a]) * (index[a] + 0.5) - 0.5 + shift[a] + 0.5)
+        - 0.5
+        for a in range(3)
+    ]
+    inside = np.logical_and.reduce(
+        [(m >= -0.5) & (m < n - 0.5) for m, n in zip(moving_index, moving_shape, strict=True)]
+    )
+    clamped = [np.clip(m, 0, n - 1) for m, n in zip(moving_index, moving_shape, strict=True)]
+    expected = np.where(inside, 1.0 + clamped[0] + 10.0 * clamped[1] + 100.0 * clamped[2], 0.0)
+    nearest = [np.floor(c + 0.5).astype(int) for c in clamped]
+    expected_labels = np.where(inside, labels[nearest[0], nearest[1], nearest[2]], 0.0)
+    moving_xyz = np.stack(moving_index[::-1], axis=-1)
+    fixed_xyz = np.stack(index[::-1], axis=-1)
+    moving_ras = moving_xyz @ moving_affine[:3, :3].T + moving_affine[:3, 3]
+    fixed_ras = fixed_xyz @ fixed_affine[:3, :3].T + fixed_affine[:3, 3]
+    expected_field = (moving_ras - fixed_ras) * np.array([-1.0, -1.0, 1.0])
+    norms = np.linalg.norm(expected_field, axis=-1)
+
+    assert not inside[-1].any() and inside[0].all()
+    np.testing.assert_allclose(warped, expected, atol=1e-3)
+    assert warped_labels is not None
+    np.testing.assert_array_equal(warped_labels, expected_labels)
+    np.testing.assert_allclose(field, expected_field, atol=1e-4)
+    assert mean_mm == pytest.approx(float(norms.mean()), abs=1e-4)
+    assert max_mm == pytest.approx(float(norms.max()), abs=1e-4)
+
+
+def test_missing_weights_raise_asset_not_ready(tmp_path: Path) -> None:
+    """Both variants reject a weights folder without their SafeTensors file."""
+    mov = tmp_path / "moving.nii.gz"
+    fix = tmp_path / "fixed.nii.gz"
+    arr = np.linspace(-500, 500, 64, dtype=np.float32).reshape(4, 4, 4)
+    write_volume(mov, arr, np.eye(4, dtype=np.float64), dtype=np.float32)
+    write_volume(fix, arr, np.eye(4, dtype=np.float64), dtype=np.float32)
+
+    with pytest.raises(AssetNotReadyError):
+        run_unigradicon(
+            moving_path=mov,
+            fixed_path=fix,
+            output_dir=tmp_path / "out",
+            moving_modality="ct",
+            fixed_modality="ct",
+            weights_path=tmp_path,
+        )
+    with pytest.raises(AssetNotReadyError):
+        run_multigradicon(
+            moving_path=mov,
+            fixed_path=fix,
+            output_dir=tmp_path / "out2",
+            moving_modality="ct",
+            fixed_modality="mri",
+            weights_path=tmp_path,
+        )

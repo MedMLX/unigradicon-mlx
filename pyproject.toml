@@ -1,0 +1,113 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "unigradicon-mlx"
+version = "0.1.0"
+description = "3D deformable unimodal and multimodal medical image registration with uniGradICON and multiGradICON in native MLX on Apple Silicon"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+requires-python = ">=3.13,<3.14"
+authors = [
+  { name = "Joseph Sandoval" },
+  { name = "Alfredo Sandoval Jr." },
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "Operating System :: MacOS :: MacOS X",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Scientific/Engineering :: Medical Science Apps.",
+]
+keywords = [
+  "mlx",
+  "apple-silicon",
+  "metal",
+  "medical-imaging",
+  "registration",
+  "unigradicon",
+  "multigradicon",
+]
+dependencies = [
+  "medmlx-core[nifti]>=0.3.8,<0.4",
+  "mlx>=0.32.5,<0.33; platform_system == 'Darwin' and platform_machine == 'arm64'",
+  "nibabel>=5.4.2,<6",
+  "numpy>=2.0,<3",
+]
+
+[project.urls]
+Homepage = "https://medmlx.org"
+Documentation = "https://github.com/MedMLX/unigradicon-mlx/blob/v0.1.0/README.md"
+Repository = "https://github.com/MedMLX/unigradicon-mlx"
+Issues = "https://github.com/MedMLX/unigradicon-mlx/issues"
+Weights = "https://huggingface.co/MedMLX/unigradicon-mlx"
+MedMLX = "https://github.com/MedMLX/medmlx"
+Original = "https://github.com/uncbiag/uniGradICON"
+
+[project.entry-points."medmlx.models"]
+unigradicon = "unigradicon_mlx.tasks.unigradicon:MODEL"
+multigradicon = "unigradicon_mlx.tasks.multigradicon:MODEL"
+
+[dependency-groups]
+# Reading upstream PyTorch checkpoints for scripts/convert_weights.py; inference never imports torch.
+convert = [
+  "safetensors>=0.5,<1",
+  "torch>=2.6,<3",
+]
+dev = [
+  "pytest==9.1.1",
+  "pyright==1.1.414",
+  "ruff>=0.14,<1",
+]
+
+[tool.uv]
+environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
+required-environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/unigradicon_mlx"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"THIRD_PARTY_NOTICES.md" = "unigradicon_mlx/THIRD_PARTY_NOTICES.md"
+"LICENSE" = "unigradicon_mlx/LICENSE"
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+  "src/unigradicon_mlx",
+  "pyproject.toml",
+  "README.md",
+  "LICENSE",
+  "THIRD_PARTY_NOTICES.md",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "TID251", "TID252", "ANN401"]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"typing.Any" = { msg = "Use a precise type and parse untyped values at the boundary." }
+"typing_extensions.Any" = { msg = "Use a precise type and parse untyped values at the boundary." }
+
+[tool.pyright]
+include = ["src", "tests", "typings"]
+extraPaths = ["src", "tests"]
+pythonVersion = "3.13"
+typeCheckingMode = "strict"
+enableTypeIgnoreComments = false
+reportUnnecessaryTypeIgnoreComment = "error"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-config --strict-markers"
