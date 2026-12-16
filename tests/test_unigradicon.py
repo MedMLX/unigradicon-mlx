@@ -191,6 +191,39 @@ def test_resample_follows_upstream_extent_aligned_map() -> None:
     assert max_mm == pytest.approx(float(norms.max()), abs=1e-4)
 
 
+@pytest.mark.parametrize("shift,label", [(0.0078125, 1.0), (0.0, 1.0 + 2**-25), (0.0, -1e-50)])
+def test_invalid_moving_labels_fail_before_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shift: float, label: float
+) -> None:
+    """Validate the source grid and labels before rounding them to network precision."""
+    from unigradicon_mlx import model
+
+    def load(_path: Path, *, precision: str) -> model.UniGradICONNet:
+        return model.UniGradICONNet()
+
+    def unexpected_prediction(*args: object) -> None:
+        pytest.fail("Invalid segmentation reached prediction")
+
+    monkeypatch.setattr(model, "load_weights", load)
+    monkeypatch.setattr(model.UniGradICONNet, "predict_phi", unexpected_prediction)
+    (tmp_path / "unigradicon.safetensors").touch()
+    image = tmp_path / "image.nii"
+    mask = tmp_path / "labels.nii"
+    affine = np.eye(4, dtype=np.float64)
+    affine[0, 3] = 1024.0
+    data = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+    write_volume(image, data, affine, dtype=np.float32)
+    labels = np.zeros(data.shape, dtype=np.float64)
+    labels[0, 1, 2] = label
+    affine[0, 3] += shift
+    write_volume(mask, labels, affine, dtype=np.float64)
+    with pytest.raises(InvalidInputError, match="moving_segmentation_path"):
+        run_unigradicon(
+            moving_path=image, fixed_path=image, moving_modality="ct", fixed_modality="ct",
+            moving_segmentation_path=mask, weights_path=tmp_path, output_dir=tmp_path / "out",
+        )
+
+
 def test_missing_weights_raise_asset_not_ready(tmp_path: Path) -> None:
     """Both variants reject a weights folder without their SafeTensors file."""
     mov = tmp_path / "moving.nii.gz"

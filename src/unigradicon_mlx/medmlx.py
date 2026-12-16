@@ -12,6 +12,7 @@ import numpy as np
 from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError
 from medmlx_core.files import PathLike, input_file, output_targets, publish
+from medmlx_core.geometry import same_grid
 from medmlx_core.outputs import Artifact, artifact
 from medmlx_core.outputs import RunResult as _RunResult
 from medmlx_core.runtime import import_mlx
@@ -91,13 +92,35 @@ def preprocess_intensity(
     return normalized
 
 
-def _load_3d_nifti(path: Path, role: str) -> tuple[Volume[np.float32], NDArray[np.float32]]:
+def _nifti_file(role: str, value: PathLike) -> Path:
+    path = input_file(role, value)
     if not path.name.lower().endswith((".nii", ".nii.gz")):
         raise InvalidInputError(f"{role} must be a .nii or .nii.gz file: {path}")
+    return path
+
+
+def _load_3d_nifti(path: Path, role: str) -> tuple[Volume[np.float32], NDArray[np.float32]]:
     vol = read_volume(path, role=role, dtype=np.float32)
     # Transpose NIfTI (X, Y, Z) to ICON's (Z, Y, X) array order.
     zyx = np.ascontiguousarray(np.asarray(vol.data, dtype=np.float32).transpose(2, 1, 0))
     return vol, zyx
+
+
+def _moving_labels(path: Path, moving: Volume[np.float32]) -> NDArray[np.float32]:
+    """Check labels in source precision, then pack exact uint16-range values for MLX."""
+    volume = read_volume(path, role="moving_segmentation_path", dtype=None)
+    if not same_grid(
+        volume.data.shape, volume.affine, moving.data.shape, moving.affine, atol_mm=1e-4
+    ):
+        raise InvalidInputError("moving_segmentation_path must share moving_path's voxel grid")
+    labels = volume.data
+    if (
+        labels.min() < 0
+        or labels.max() > 65535
+        or (labels.dtype.kind == "f" and np.any(labels != np.rint(labels)))
+    ):
+        raise InvalidInputError("moving_segmentation_path must hold integer labels from 0 to 65535")
+    return np.ascontiguousarray(labels.transpose(2, 1, 0), dtype=np.float32)
 
 
 # Fixed-grid slices resampled per step; bounds the MLX temporaries for large scans.
@@ -329,10 +352,10 @@ class RegistrationModel:
         if moving_modality not in ("ct", "mri") or fixed_modality not in ("ct", "mri"):
             raise InvalidInputError("moving_modality and fixed_modality must be 'ct' or 'mri'")
 
-        moving_file = input_file("moving_path", moving_path)
-        fixed_file = input_file("fixed_path", fixed_path)
+        moving_file = _nifti_file("moving_path", moving_path)
+        fixed_file = _nifti_file("fixed_path", fixed_path)
         segmentation_file = (
-            input_file("moving_segmentation_path", moving_segmentation_path)
+            _nifti_file("moving_segmentation_path", moving_segmentation_path)
             if moving_segmentation_path is not None
             else None
         )
@@ -356,25 +379,11 @@ class RegistrationModel:
             with measure_stage("preprocessing"):
                 moving_img, moving_zyx = _load_3d_nifti(moving_file, "moving_path")
                 fixed_img, fixed_zyx = _load_3d_nifti(fixed_file, "fixed_path")
-                segmentation_zyx: NDArray[np.float32] | None = None
-                if segmentation_file is not None:
-                    segmentation_img, segmentation_zyx = _load_3d_nifti(
-                        segmentation_file, "moving_segmentation_path"
-                    )
-                    if segmentation_img.data.shape != moving_img.data.shape or not np.allclose(
-                        segmentation_img.affine, moving_img.affine, atol=1e-4
-                    ):
-                        raise InvalidInputError(
-                            "moving_segmentation_path must share moving_path's voxel grid"
-                        )
-                    if (
-                        np.any(segmentation_zyx != np.rint(segmentation_zyx))
-                        or float(np.min(segmentation_zyx)) < 0
-                        or float(np.max(segmentation_zyx)) > 65535
-                    ):
-                        raise InvalidInputError(
-                            "moving_segmentation_path must hold integer labels from 0 to 65535"
-                        )
+                segmentation_zyx = (
+                    _moving_labels(segmentation_file, moving_img)
+                    if segmentation_file is not None
+                    else None
+                )
                 mov_norm = preprocess_intensity(moving_zyx, moving_modality)
                 fix_norm = preprocess_intensity(fixed_zyx, fixed_modality)
                 mov_175 = trilinear_resize_3d(

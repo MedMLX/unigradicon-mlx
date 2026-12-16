@@ -32,7 +32,7 @@ def convert(output_dir: Path, work_dir: Path) -> None:
                 continue
             arr = val.detach().cpu().to(torch.float32).numpy()
             if ".upConvs." in key and key.endswith(".weight") and arr.ndim == 5:
-                # PyTorch ConvTranspose3d: (C_in, C_out, KD, KH, KW) -> MLX: (C_out, KD, KH, KW, C_in)
+                # ConvTranspose3d: (C_in, C_out, KD, KH, KW) -> MLX: (C_out, KD, KH, KW, C_in)
                 arr = np.ascontiguousarray(arr.transpose(1, 2, 3, 4, 0))
             elif arr.ndim == 5:
                 # PyTorch Conv3d: (C_out, C_in, KD, KH, KW) -> MLX: (C_out, KD, KH, KW, C_in)
@@ -40,7 +40,8 @@ def convert(output_dir: Path, work_dir: Path) -> None:
             tensors[key] = np.ascontiguousarray(arr)
         out_path = output_dir / f"{name}.safetensors"
         save_file(tensors, str(out_path))
-        print(f"Saved {len(tensors)} tensors to {out_path} ({out_path.stat().st_size / 1e6:.1f} MB)")
+        size_mb = out_path.stat().st_size / 1e6
+        print(f"Saved {len(tensors)} tensors to {out_path} ({size_mb:.1f} MB)")
     (output_dir / "config.json").write_text(
         json.dumps(
             {
