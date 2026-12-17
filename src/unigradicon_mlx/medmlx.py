@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, cast
 
@@ -68,6 +69,99 @@ class Details(TypedDict):
 
 
 type RunResult = _RunResult[Details]
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedRegistration:
+    moving_modality: Modality
+    fixed_modality: Modality
+    moving_img: Volume[np.float32]
+    fixed_img: Volume[np.float32]
+    moving_zyx: NDArray[np.float32]
+    fixed_zyx: NDArray[np.float32]
+    moving_affine: NDArray[np.float64]
+    fixed_affine: NDArray[np.float64]
+    mov_norm: NDArray[np.float32]
+    fix_norm: NDArray[np.float32]
+    segmentation_zyx: NDArray[np.float32] | None
+    targets: dict[str, Path]
+
+
+def _prepare_registration_inputs(
+    variant: Variant,
+    *,
+    moving_path: PathLike,
+    fixed_path: PathLike,
+    output_dir: PathLike,
+    moving_modality: Modality,
+    fixed_modality: Modality,
+    moving_segmentation_path: PathLike | None,
+    overwrite: bool,
+) -> _PreparedRegistration:
+    _validate_modalities(variant, moving_modality, fixed_modality)
+    moving_file = _nifti_file("moving_path", moving_path)
+    fixed_file = _nifti_file("fixed_path", fixed_path)
+    segmentation_file = (
+        _nifti_file("moving_segmentation_path", moving_segmentation_path)
+        if moving_segmentation_path is not None
+        else None
+    )
+    reserved = {
+        "warped_moving": "warped_moving.nii.gz",
+        "displacement_field": "displacement_field.nii.gz",
+    }
+    if segmentation_file is not None:
+        reserved["warped_segmentation"] = "warped_segmentation.nii.gz"
+    inputs = [moving_file, fixed_file] + (
+        [segmentation_file] if segmentation_file is not None else []
+    )
+    targets = output_targets(output_dir, reserved, overwrite=overwrite, inputs=inputs)
+
+    moving_img, moving_zyx = _load_3d_nifti(moving_file, "moving_path")
+    fixed_img, fixed_zyx = _load_3d_nifti(fixed_file, "fixed_path")
+    raw_moving_affine = np.asarray(moving_img.affine, dtype=np.float64)
+    fixed_affine = np.asarray(fixed_img.affine, dtype=np.float64)
+    moving_affine = raw_moving_affine
+    segmentation_xyz = (
+        _moving_labels_xyz(segmentation_file, moving_img)
+        if segmentation_file is not None
+        else None
+    )
+    moving_codes = axis_codes(raw_moving_affine)
+    fixed_codes = axis_codes(fixed_affine)
+    if moving_codes != fixed_codes:
+        oriented_moving, moving_affine = orient(
+            moving_img.data[None], raw_moving_affine, fixed_codes,
+        )
+        moving_zyx = np.ascontiguousarray(
+            np.asarray(oriented_moving[0], dtype=np.float32).transpose(2, 1, 0)
+        )
+        if segmentation_xyz is not None:
+            oriented_seg, _ = orient(
+                segmentation_xyz[None], raw_moving_affine, fixed_codes,
+            )
+            segmentation_xyz = np.ascontiguousarray(oriented_seg[0], dtype=np.float32)
+    segmentation_zyx = (
+        np.ascontiguousarray(segmentation_xyz.transpose(2, 1, 0), dtype=np.float32)
+        if segmentation_xyz is not None
+        else None
+    )
+    mov_norm = preprocess_intensity(moving_zyx, moving_modality)
+    fix_norm = preprocess_intensity(fixed_zyx, fixed_modality)
+    return _PreparedRegistration(
+        moving_modality=moving_modality,
+        fixed_modality=fixed_modality,
+        moving_img=moving_img,
+        fixed_img=fixed_img,
+        moving_zyx=moving_zyx,
+        fixed_zyx=fixed_zyx,
+        moving_affine=moving_affine,
+        fixed_affine=fixed_affine,
+        mov_norm=mov_norm,
+        fix_norm=fix_norm,
+        segmentation_zyx=segmentation_zyx,
+        targets=targets,
+    )
 
 
 def preprocess_intensity(
@@ -321,6 +415,149 @@ def resample_on_fixed_grid(
     return warped, segmentation, field, mean, norm_max
 
 
+def _open_network(
+    variant: Variant, *, weights_path: PathLike | None, precision: Precision,
+) -> tuple[Path, str | None, UniGradICONNet]:
+    if weights_path is None:
+        import_mlx()
+    folder = model_folder(variant, weights_path)
+    revision = weights_revision(folder)
+    weights_file = folder / f"{variant}.safetensors"
+    if not weights_file.is_file():
+        raise AssetNotReadyError(f"{variant} weights file is missing: {weights_file}")
+    with measure_stage("loading"):
+        from unigradicon_mlx.model import load_weights
+
+        net = load_weights(weights_file, precision=precision)
+    return folder, revision, net
+
+
+def _execute_prepared(
+    net: UniGradICONNet,
+    *,
+    variant: Variant,
+    precision: Precision,
+    revision: str | None,
+    prepared: _PreparedRegistration,
+) -> RunResult:
+    mx = import_mlx()
+
+    from unigradicon_mlx.model import NETWORK_SHAPE
+    from unigradicon_mlx.ops import trilinear_resize_3d
+
+    with _cache_limited(mx):
+        with measure_stage("preprocessing"):
+            mov_175 = trilinear_resize_3d(
+                mx.array(prepared.mov_norm)[None, ..., None],
+                NETWORK_SHAPE,
+                align_corners=False,
+            )
+            fix_175 = trilinear_resize_3d(
+                mx.array(prepared.fix_norm)[None, ..., None],
+                NETWORK_SHAPE,
+                align_corners=False,
+            )
+            mx.eval(mov_175, fix_175)
+
+        with measure_stage("inference"):
+            phi_175 = net.predict_phi(mov_175, fix_175)
+            del mov_175, fix_175
+            fixed_shape_zyx = (
+                prepared.fixed_zyx.shape[0],
+                prepared.fixed_zyx.shape[1],
+                prepared.fixed_zyx.shape[2],
+            )
+            warped_zyx, warped_segmentation_zyx, field_zyx, mean_mm, max_mm = (
+                resample_on_fixed_grid(
+                    phi_175,
+                    prepared.moving_zyx,
+                    prepared.segmentation_zyx,
+                    fixed_shape_zyx,
+                    prepared.moving_affine,
+                    prepared.fixed_affine,
+                )
+            )
+
+    fixed_img = prepared.fixed_img
+    moving_img = prepared.moving_img
+    targets = prepared.targets
+    fixed_affine = prepared.fixed_affine
+    warped_xyz = np.ascontiguousarray(warped_zyx.transpose(2, 1, 0), dtype=np.float32)
+    # ITK's NIfTI vector layout: (X, Y, Z, 1, 3) with LPS components and intent "vector".
+    field_xyz = np.ascontiguousarray(field_zyx.transpose(2, 1, 0, 3)[:, :, :, None, :])
+    field_img = nib.Nifti1Image(field_xyz, fixed_affine)
+    field_view = cast(_VectorFieldImage, field_img)
+    field_view.header.set_data_dtype(np.float32)
+    field_view.header.set_intent("vector")
+    field_view.header.set_xyzt_units("mm")
+    field_view.set_qform(fixed_affine, code=1)
+    field_view.set_sform(fixed_affine, code=1)
+
+    def _write_warped(p: Path) -> None:
+        write_like(p, warped_xyz, fixed_img, dtype=np.float32)
+
+    def _write_field(p: Path) -> None:
+        save_nifti(field_img, p)
+
+    writes: dict[Path, Callable[[Path], None]] = {
+        targets["warped_moving"]: _write_warped,
+        targets["displacement_field"]: _write_field,
+    }
+    artifacts: dict[str, Artifact] = {
+        "warped_moving": artifact(
+            kind="registered_image", coordinate_space="image_physical", grid_of="fixed_path"
+        ),
+        "displacement_field": artifact(
+            kind="transform",
+            coordinate_space="image_physical",
+            grid_of="fixed_path",
+            units="mm",
+        ),
+    }
+    if warped_segmentation_zyx is not None and "warped_segmentation" in targets:
+        max_label = int(np.max(warped_segmentation_zyx)) if warped_segmentation_zyx.size else 0
+        label_dtype: type[np.uint8] | type[np.uint16] = (
+            np.uint8 if max_label <= 255 else np.uint16
+        )
+        warped_segmentation_xyz = np.ascontiguousarray(
+            warped_segmentation_zyx.transpose(2, 1, 0), dtype=label_dtype
+        )
+
+        def _write_segmentation(p: Path) -> None:
+            write_like(p, warped_segmentation_xyz, fixed_img, dtype=label_dtype)
+
+        writes[targets["warped_segmentation"]] = _write_segmentation
+        artifacts["warped_segmentation"] = artifact(
+            kind="label_map",
+            coordinate_space="image_physical",
+            grid_of="fixed_path",
+            labels=[],
+        )
+
+    with measure_stage("writing"):
+        publish(writes)
+
+    details: Details = {
+        "weights_revision": revision,
+        "backend": "metal",
+        "precision": precision,
+        "variant": variant,
+        "moving_modality": prepared.moving_modality,
+        "fixed_modality": prepared.fixed_modality,
+        "fixed_shape": list(fixed_img.data.shape),
+        "moving_shape": list(moving_img.data.shape),
+        "mean_displacement_mm": round(mean_mm, 3),
+        "max_displacement_mm": round(max_mm, 3),
+    }
+    if warped_segmentation_zyx is not None:
+        details["warped_segmentation"] = True
+    return {
+        "outputs": {role: path.as_posix() for role, path in targets.items()},
+        "artifacts": artifacts,
+        "details": details,
+    }
+
+
 class RegistrationModel:
     """Reusable uniGradICON or multiGradICON model keeping weights resident on Metal."""
 
@@ -333,19 +570,10 @@ class RegistrationModel:
     ) -> None:
         self._variant: Variant = variant
         self._precision: Precision = parse_precision(precision)
-        if weights_path is None:
-            import_mlx()
-        self._folder = model_folder(variant, weights_path)
-        self._revision = weights_revision(self._folder)
-        weights_file = self._folder / f"{variant}.safetensors"
-        if not weights_file.is_file():
-            raise AssetNotReadyError(f"{variant} weights file is missing: {weights_file}")
-        with measure_stage("loading"):
-            from unigradicon_mlx.model import load_weights
-
-            self._net: UniGradICONNet | None = load_weights(
-                weights_file, precision=self._precision
-            )
+        self._folder, self._revision, net = _open_network(
+            variant, weights_path=weights_path, precision=self._precision
+        )
+        self._net: UniGradICONNet | None = net
 
     def run(
         self,
@@ -362,163 +590,24 @@ class RegistrationModel:
         net = self._net
         if net is None:
             raise RuntimeError(f"{self._variant} model is closed")
-        _validate_modalities(self._variant, moving_modality, fixed_modality)
-
-        moving_file = _nifti_file("moving_path", moving_path)
-        fixed_file = _nifti_file("fixed_path", fixed_path)
-        segmentation_file = (
-            _nifti_file("moving_segmentation_path", moving_segmentation_path)
-            if moving_segmentation_path is not None
-            else None
+        with measure_stage("preprocessing"):
+            prepared = _prepare_registration_inputs(
+                self._variant,
+                moving_path=moving_path,
+                fixed_path=fixed_path,
+                output_dir=output_dir,
+                moving_modality=moving_modality,
+                fixed_modality=fixed_modality,
+                moving_segmentation_path=moving_segmentation_path,
+                overwrite=overwrite,
+            )
+        return _execute_prepared(
+            net,
+            variant=self._variant,
+            precision=self._precision,
+            revision=self._revision,
+            prepared=prepared,
         )
-        reserved = {
-            "warped_moving": "warped_moving.nii.gz",
-            "displacement_field": "displacement_field.nii.gz",
-        }
-        if segmentation_file is not None:
-            reserved["warped_segmentation"] = "warped_segmentation.nii.gz"
-        inputs = [moving_file, fixed_file] + (
-            [segmentation_file] if segmentation_file is not None else []
-        )
-        targets = output_targets(output_dir, reserved, overwrite=overwrite, inputs=inputs)
-
-        mx = import_mlx()
-
-        from unigradicon_mlx.model import NETWORK_SHAPE
-        from unigradicon_mlx.ops import trilinear_resize_3d
-
-        with _cache_limited(mx):
-            with measure_stage("preprocessing"):
-                moving_img, moving_zyx = _load_3d_nifti(moving_file, "moving_path")
-                fixed_img, fixed_zyx = _load_3d_nifti(fixed_file, "fixed_path")
-                raw_moving_affine = np.asarray(moving_img.affine, dtype=np.float64)
-                fixed_affine = np.asarray(fixed_img.affine, dtype=np.float64)
-                moving_affine = raw_moving_affine
-                segmentation_xyz = (
-                    _moving_labels_xyz(segmentation_file, moving_img)
-                    if segmentation_file is not None
-                    else None
-                )
-                moving_codes = axis_codes(raw_moving_affine)
-                fixed_codes = axis_codes(fixed_affine)
-                if moving_codes != fixed_codes:
-                    oriented_moving, moving_affine = orient(
-                        moving_img.data[None], raw_moving_affine, fixed_codes,
-                    )
-                    moving_zyx = np.ascontiguousarray(
-                        np.asarray(oriented_moving[0], dtype=np.float32).transpose(2, 1, 0)
-                    )
-                    if segmentation_xyz is not None:
-                        oriented_seg, _ = orient(
-                            segmentation_xyz[None], raw_moving_affine, fixed_codes,
-                        )
-                        segmentation_xyz = np.ascontiguousarray(oriented_seg[0], dtype=np.float32)
-                segmentation_zyx = (
-                    np.ascontiguousarray(segmentation_xyz.transpose(2, 1, 0), dtype=np.float32)
-                    if segmentation_xyz is not None
-                    else None
-                )
-                mov_norm = preprocess_intensity(moving_zyx, moving_modality)
-                fix_norm = preprocess_intensity(fixed_zyx, fixed_modality)
-                mov_175 = trilinear_resize_3d(
-                    mx.array(mov_norm)[None, ..., None], NETWORK_SHAPE, align_corners=False
-                )
-                fix_175 = trilinear_resize_3d(
-                    mx.array(fix_norm)[None, ..., None], NETWORK_SHAPE, align_corners=False
-                )
-                mx.eval(mov_175, fix_175)
-                del mov_norm, fix_norm
-
-            with measure_stage("inference"):
-                phi_175 = net.predict_phi(mov_175, fix_175)
-                del mov_175, fix_175
-                fixed_shape_zyx = (fixed_zyx.shape[0], fixed_zyx.shape[1], fixed_zyx.shape[2])
-                warped_zyx, warped_segmentation_zyx, field_zyx, mean_mm, max_mm = (
-                    resample_on_fixed_grid(
-                        phi_175,
-                        moving_zyx,
-                        segmentation_zyx,
-                        fixed_shape_zyx,
-                        moving_affine,
-                        fixed_affine,
-                    )
-                )
-
-        fixed_affine = np.asarray(fixed_img.affine, dtype=np.float64)
-        warped_xyz = np.ascontiguousarray(warped_zyx.transpose(2, 1, 0), dtype=np.float32)
-        # ITK's NIfTI vector layout: (X, Y, Z, 1, 3) with LPS components and intent "vector".
-        field_xyz = np.ascontiguousarray(field_zyx.transpose(2, 1, 0, 3)[:, :, :, None, :])
-        field_img = nib.Nifti1Image(field_xyz, fixed_affine)
-        field_view = cast(_VectorFieldImage, field_img)
-        field_view.header.set_data_dtype(np.float32)
-        field_view.header.set_intent("vector")
-        field_view.header.set_xyzt_units("mm")
-        field_view.set_qform(fixed_affine, code=1)
-        field_view.set_sform(fixed_affine, code=1)
-
-        def _write_warped(p: Path) -> None:
-            write_like(p, warped_xyz, fixed_img, dtype=np.float32)
-
-        def _write_field(p: Path) -> None:
-            save_nifti(field_img, p)
-
-        writes: dict[Path, Callable[[Path], None]] = {
-            targets["warped_moving"]: _write_warped,
-            targets["displacement_field"]: _write_field,
-        }
-        artifacts: dict[str, Artifact] = {
-            "warped_moving": artifact(
-                kind="registered_image", coordinate_space="image_physical", grid_of="fixed_path"
-            ),
-            "displacement_field": artifact(
-                kind="transform",
-                coordinate_space="image_physical",
-                grid_of="fixed_path",
-                units="mm",
-            ),
-        }
-        if warped_segmentation_zyx is not None and "warped_segmentation" in targets:
-            max_label = int(np.max(warped_segmentation_zyx)) if warped_segmentation_zyx.size else 0
-            label_dtype: type[np.uint8] | type[np.uint16] = (
-                np.uint8 if max_label <= 255 else np.uint16
-            )
-            warped_segmentation_xyz = np.ascontiguousarray(
-                warped_segmentation_zyx.transpose(2, 1, 0), dtype=label_dtype
-            )
-
-            def _write_segmentation(p: Path) -> None:
-                write_like(p, warped_segmentation_xyz, fixed_img, dtype=label_dtype)
-
-            writes[targets["warped_segmentation"]] = _write_segmentation
-            artifacts["warped_segmentation"] = artifact(
-                kind="label_map",
-                coordinate_space="image_physical",
-                grid_of="fixed_path",
-                labels=[],
-            )
-
-        with measure_stage("writing"):
-            publish(writes)
-
-        details: Details = {
-            "weights_revision": self._revision,
-            "backend": "metal",
-            "precision": self._precision,
-            "variant": self._variant,
-            "moving_modality": moving_modality,
-            "fixed_modality": fixed_modality,
-            "fixed_shape": list(fixed_img.data.shape),
-            "moving_shape": list(moving_img.data.shape),
-            "mean_displacement_mm": round(mean_mm, 3),
-            "max_displacement_mm": round(max_mm, 3),
-        }
-        if warped_segmentation_zyx is not None:
-            details["warped_segmentation"] = True
-        return {
-            "outputs": {role: path.as_posix() for role, path in targets.items()},
-            "artifacts": artifacts,
-            "details": details,
-        }
 
     def close(self) -> None:
         """Release registration weights and clear the MLX cache."""
@@ -583,9 +672,10 @@ def run_variant(
     overwrite: bool = False,
 ) -> RunResult:
     """Register one 3D NIfTI pair with ``unigradicon`` or ``multigradicon`` on Metal."""
-    _validate_modalities(variant, moving_modality, fixed_modality)
-    with RegistrationModel(variant, weights_path=weights_path, precision=precision) as model:
-        return model.run(
+    parsed_precision = parse_precision(precision)
+    with measure_stage("preprocessing"):
+        prepared = _prepare_registration_inputs(
+            variant,
             moving_path=moving_path,
             fixed_path=fixed_path,
             output_dir=output_dir,
@@ -594,6 +684,20 @@ def run_variant(
             moving_segmentation_path=moving_segmentation_path,
             overwrite=overwrite,
         )
+    _, revision, net = _open_network(
+        variant, weights_path=weights_path, precision=parsed_precision
+    )
+    try:
+        return _execute_prepared(
+            net,
+            variant=variant,
+            precision=parsed_precision,
+            revision=revision,
+            prepared=prepared,
+        )
+    finally:
+        del net
+        import_mlx().clear_cache()
 
 
 def load_unigradicon(

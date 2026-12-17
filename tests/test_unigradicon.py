@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pytest
@@ -294,6 +294,53 @@ def test_unimodal_unigradicon_rejects_mismatched_modalities(
             output_dir=tmp_path / "out_loaded_mismatch",
             moving_modality="mri",
             fixed_modality="ct",
+        )
+
+
+def test_run_validates_inputs_before_weight_lookup(
+    tmp_path: Path,
+) -> None:
+    """One-shot registration rejects invalid inputs and outputs before it looks for weights."""
+    from unigradicon_mlx.precision import Precision
+
+    absent_weights = tmp_path / "no_weights"
+
+    mov = tmp_path / "moving.nii.gz"
+    fix = tmp_path / "fixed.nii.gz"
+    arr = np.linspace(-500, 500, 64, dtype=np.float32).reshape(4, 4, 4)
+    write_volume(mov, arr, np.eye(4, dtype=np.float64), dtype=np.float32)
+    write_volume(fix, arr, np.eye(4, dtype=np.float64), dtype=np.float32)
+
+    with pytest.raises(InvalidInputError, match="moving_path"):
+        run_unigradicon(
+            moving_path=tmp_path / "missing.nii.gz",
+            fixed_path=fix,
+            output_dir=tmp_path / "out_missing",
+            moving_modality="ct",
+            fixed_modality="ct",
+            weights_path=absent_weights,
+        )
+    with pytest.raises(InvalidInputError, match="precision"):
+        run_unigradicon(
+            moving_path=mov,
+            fixed_path=fix,
+            output_dir=tmp_path / "out_precision",
+            moving_modality="ct",
+            fixed_modality="ct",
+            weights_path=absent_weights,
+            precision=cast(Precision, "bf16"),
+        )
+    existing_out = tmp_path / "existing_out"
+    existing_out.mkdir()
+    (existing_out / "warped_moving.nii.gz").touch()
+    with pytest.raises(InvalidInputError, match="overwrite"):
+        run_unigradicon(
+            moving_path=mov,
+            fixed_path=fix,
+            output_dir=existing_out,
+            moving_modality="ct",
+            fixed_modality="ct",
+            weights_path=absent_weights,
         )
 
 
