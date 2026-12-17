@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError
 from medmlx_core.runtime import import_mlx
-from medmlx_core.volumes import write_volume
+from medmlx_core.transforms import orient
+from medmlx_core.volumes import read_volume, write_volume
 from mlx import nn
+
+if TYPE_CHECKING:
+    from mlx.core import array
 
 from unigradicon_mlx.medmlx import (
     preprocess_intensity,
@@ -250,3 +255,110 @@ def test_missing_weights_raise_asset_not_ready(tmp_path: Path) -> None:
             fixed_modality="mri",
             weights_path=tmp_path,
         )
+
+
+def test_unimodal_unigradicon_rejects_mismatched_modalities(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unimodal unigradicon refuses cross-modality pairs before weights load or model run."""
+    from unigradicon_mlx import model as icon_model
+    from unigradicon_mlx.medmlx import load_unigradicon
+
+    mov = tmp_path / "moving.nii.gz"
+    fix = tmp_path / "fixed.nii.gz"
+    arr = np.linspace(-500, 500, 64, dtype=np.float32).reshape(4, 4, 4)
+    write_volume(mov, arr, np.eye(4, dtype=np.float64), dtype=np.float32)
+    write_volume(fix, arr, np.eye(4, dtype=np.float64), dtype=np.float32)
+
+    with pytest.raises(InvalidInputError, match="unimodal"):
+        run_unigradicon(
+            moving_path=mov,
+            fixed_path=fix,
+            output_dir=tmp_path / "out_mismatch",
+            moving_modality="ct",
+            fixed_modality="mri",
+            weights_path=tmp_path / "missing_weights_dir",
+        )
+
+    def load(_path: Path, *, precision: str) -> icon_model.UniGradICONNet:
+        return icon_model.UniGradICONNet()
+
+    monkeypatch.setattr(icon_model, "load_weights", load)
+    (tmp_path / "unigradicon.safetensors").touch()
+    with load_unigradicon(weights_path=tmp_path) as loaded, pytest.raises(
+        InvalidInputError, match="unimodal",
+    ):
+        loaded.run(
+            moving_path=mov,
+            fixed_path=fix,
+            output_dir=tmp_path / "out_loaded_mismatch",
+            moving_modality="mri",
+            fixed_modality="ct",
+        )
+
+
+def test_unigradicon_orients_mismatched_ras_lps_before_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mismatched LPS/RAS moving volumes are oriented to fixed axes before prediction and warp."""
+    from unigradicon_mlx import model as icon_model
+
+    # Asymmetric LPS phantom (4, 5, 6) converted physically to RAS for the fixed volume.
+    moving_lps = np.arange(120, dtype=np.float32).reshape(4, 5, 6)
+    lps_affine = np.array(
+        [
+            [-1.5, 0.0, 0.0, 10.0],
+            [0.0, -2.0, 0.0, 20.0],
+            [0.0, 0.0, 3.0, -5.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    oriented_fixed, ras_affine = orient(moving_lps[None], lps_affine, "RAS")
+    fixed_ras = oriented_fixed[0]
+    seg_lps = np.zeros_like(moving_lps)
+    seg_lps[0, 1, 2] = 7.0
+    oriented_seg, _ = orient(seg_lps[None], lps_affine, "RAS")
+    seg_ras = oriented_seg[0]
+
+    mov_path = tmp_path / "moving_lps.nii.gz"
+    fix_path = tmp_path / "fixed_ras.nii.gz"
+    seg_path = tmp_path / "seg_lps.nii.gz"
+    write_volume(mov_path, moving_lps, lps_affine, dtype=np.float32)
+    write_volume(fix_path, fixed_ras, ras_affine, dtype=np.float32)
+    write_volume(seg_path, seg_lps, lps_affine, dtype=np.uint8)
+
+    class IdentityNet(icon_model.UniGradICONNet):
+        def predict_phi(self, moving_175: array, fixed_175: array) -> array:
+            # Canonicalized moving array must match fixed array before the CNN runs.
+            np.testing.assert_allclose(
+                np.asarray(moving_175, dtype=np.float32),
+                np.asarray(fixed_175, dtype=np.float32),
+                atol=1e-6,
+            )
+            return identity_grid_3d((4, 5, 6))
+
+    def load(_path: Path, *, precision: str) -> icon_model.UniGradICONNet:
+        del precision
+        return IdentityNet()
+
+    monkeypatch.setattr(icon_model, "load_weights", load)
+    (tmp_path / "unigradicon.safetensors").touch()
+    out_dir = tmp_path / "out_oriented"
+    result = run_unigradicon(
+        moving_path=mov_path,
+        fixed_path=fix_path,
+        moving_segmentation_path=seg_path,
+        moving_modality="ct",
+        fixed_modality="ct",
+        weights_path=tmp_path,
+        output_dir=out_dir,
+    )
+    warped = read_volume(out_dir / "warped_moving.nii.gz", dtype=np.float32)
+    warped_seg = read_volume(out_dir / "warped_segmentation.nii.gz", dtype=None)
+    np.testing.assert_allclose(warped.data, fixed_ras, atol=1e-4)
+    np.testing.assert_allclose(warped.affine, ras_affine, atol=1e-5)
+    np.testing.assert_array_equal(warped_seg.data, seg_ras.astype(np.uint8))
+    details = result["details"]
+    assert details["mean_displacement_mm"] == 0.0
+    assert details["max_displacement_mm"] == 0.0

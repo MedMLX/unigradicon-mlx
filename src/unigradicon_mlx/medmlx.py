@@ -17,6 +17,7 @@ from medmlx_core.outputs import Artifact, artifact
 from medmlx_core.outputs import RunResult as _RunResult
 from medmlx_core.runtime import import_mlx
 from medmlx_core.timing import measure_stage
+from medmlx_core.transforms import axis_codes, orient
 from medmlx_core.volumes import Volume, read_volume, save_nifti, write_like
 from medmlx_core.weights import model_folder, weights_revision
 from numpy.typing import NDArray
@@ -106,8 +107,20 @@ def _load_3d_nifti(path: Path, role: str) -> tuple[Volume[np.float32], NDArray[n
     return vol, zyx
 
 
-def _moving_labels(path: Path, moving: Volume[np.float32]) -> NDArray[np.float32]:
-    """Check labels in source precision, then pack exact uint16-range values for MLX."""
+def _validate_modalities(
+    variant: Variant, moving_modality: Modality, fixed_modality: Modality,
+) -> None:
+    if moving_modality not in ("ct", "mri") or fixed_modality not in ("ct", "mri"):
+        raise InvalidInputError("moving_modality and fixed_modality must be 'ct' or 'mri'")
+    if variant == "unigradicon" and moving_modality != fixed_modality:
+        raise InvalidInputError(
+            "unigradicon is unimodal and requires moving_modality == fixed_modality; "
+            "use multigradicon for cross-modality registration"
+        )
+
+
+def _moving_labels_xyz(path: Path, moving: Volume[np.float32]) -> NDArray[np.float32]:
+    """Check labels in source precision and return exact float32 voxels in (X, Y, Z) order."""
     volume = read_volume(path, role="moving_segmentation_path", dtype=None)
     if not same_grid(
         volume.data.shape, volume.affine, moving.data.shape, moving.affine, atol_mm=1e-4
@@ -120,7 +133,7 @@ def _moving_labels(path: Path, moving: Volume[np.float32]) -> NDArray[np.float32
         or (labels.dtype.kind == "f" and np.any(labels != np.rint(labels)))
     ):
         raise InvalidInputError("moving_segmentation_path must hold integer labels from 0 to 65535")
-    return np.ascontiguousarray(labels.transpose(2, 1, 0), dtype=np.float32)
+    return np.ascontiguousarray(labels, dtype=np.float32)
 
 
 # Fixed-grid slices resampled per step; bounds the MLX temporaries for large scans.
@@ -349,8 +362,7 @@ class RegistrationModel:
         net = self._net
         if net is None:
             raise RuntimeError(f"{self._variant} model is closed")
-        if moving_modality not in ("ct", "mri") or fixed_modality not in ("ct", "mri"):
-            raise InvalidInputError("moving_modality and fixed_modality must be 'ct' or 'mri'")
+        _validate_modalities(self._variant, moving_modality, fixed_modality)
 
         moving_file = _nifti_file("moving_path", moving_path)
         fixed_file = _nifti_file("fixed_path", fixed_path)
@@ -379,9 +391,31 @@ class RegistrationModel:
             with measure_stage("preprocessing"):
                 moving_img, moving_zyx = _load_3d_nifti(moving_file, "moving_path")
                 fixed_img, fixed_zyx = _load_3d_nifti(fixed_file, "fixed_path")
-                segmentation_zyx = (
-                    _moving_labels(segmentation_file, moving_img)
+                raw_moving_affine = np.asarray(moving_img.affine, dtype=np.float64)
+                fixed_affine = np.asarray(fixed_img.affine, dtype=np.float64)
+                moving_affine = raw_moving_affine
+                segmentation_xyz = (
+                    _moving_labels_xyz(segmentation_file, moving_img)
                     if segmentation_file is not None
+                    else None
+                )
+                moving_codes = axis_codes(raw_moving_affine)
+                fixed_codes = axis_codes(fixed_affine)
+                if moving_codes != fixed_codes:
+                    oriented_moving, moving_affine = orient(
+                        moving_img.data[None], raw_moving_affine, fixed_codes,
+                    )
+                    moving_zyx = np.ascontiguousarray(
+                        np.asarray(oriented_moving[0], dtype=np.float32).transpose(2, 1, 0)
+                    )
+                    if segmentation_xyz is not None:
+                        oriented_seg, _ = orient(
+                            segmentation_xyz[None], raw_moving_affine, fixed_codes,
+                        )
+                        segmentation_xyz = np.ascontiguousarray(oriented_seg[0], dtype=np.float32)
+                segmentation_zyx = (
+                    np.ascontiguousarray(segmentation_xyz.transpose(2, 1, 0), dtype=np.float32)
+                    if segmentation_xyz is not None
                     else None
                 )
                 mov_norm = preprocess_intensity(moving_zyx, moving_modality)
@@ -405,8 +439,8 @@ class RegistrationModel:
                         moving_zyx,
                         segmentation_zyx,
                         fixed_shape_zyx,
-                        np.asarray(moving_img.affine, dtype=np.float64),
-                        np.asarray(fixed_img.affine, dtype=np.float64),
+                        moving_affine,
+                        fixed_affine,
                     )
                 )
 
@@ -512,6 +546,19 @@ def _make_declaration(
         "cohort": f"{module_name}:load_model",
         "peak_memory_gb": 3.95,
         "summary": summary,
+        "input_requirements": [
+            {
+                "images": {
+                    "moving_path": {"modality": moving.upper()},
+                    "fixed_path": {"modality": fixed.upper()},
+                },
+                "arguments": {"moving_modality": moving, "fixed_modality": fixed},
+                "same_grid": False,
+            }
+            for moving in ("ct", "mri")
+            for fixed in ("ct", "mri")
+            if moving == fixed or variant == "multigradicon"
+        ],
         "example_arguments": {
             "moving_path": "moving.nii.gz",
             "fixed_path": "fixed.nii.gz",
@@ -536,6 +583,7 @@ def run_variant(
     overwrite: bool = False,
 ) -> RunResult:
     """Register one 3D NIfTI pair with ``unigradicon`` or ``multigradicon`` on Metal."""
+    _validate_modalities(variant, moving_modality, fixed_modality)
     with RegistrationModel(variant, weights_path=weights_path, precision=precision) as model:
         return model.run(
             moving_path=moving_path,
