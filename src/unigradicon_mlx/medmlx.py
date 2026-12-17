@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Generator
+import math
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,7 +11,7 @@ from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, cas
 
 import nibabel as nib
 import numpy as np
-from medmlx_core.declarations import ModelDeclaration
+from medmlx_core.declarations import EstimateImage, ModelDeclaration
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError
 from medmlx_core.files import PathLike, input_file, output_targets, publish
 from medmlx_core.geometry import same_grid
@@ -187,10 +188,18 @@ def preprocess_intensity(
     return normalized
 
 
-def _nifti_file(role: str, value: PathLike) -> Path:
-    path = input_file(role, value)
+def _check_nifti_suffix(role: str, value: object) -> None:
+    """Require a ``.nii`` or ``.nii.gz`` file name without touching the filesystem."""
+    if not isinstance(value, str | Path):
+        raise InvalidInputError(f"{role} must be a path")
+    path = Path(value)
     if not path.name.lower().endswith((".nii", ".nii.gz")):
         raise InvalidInputError(f"{role} must be a .nii or .nii.gz file: {path}")
+
+
+def _nifti_file(role: str, value: PathLike) -> Path:
+    path = input_file(role, value)
+    _check_nifti_suffix(role, path)
     return path
 
 
@@ -624,6 +633,78 @@ class RegistrationModel:
         self.close()
 
 
+def _valid_3d_shape(shape: Sequence[int]) -> tuple[int, int, int] | None:
+    """Return a positive 3D shape tuple or ``None`` if invalid."""
+    if len(shape) != 3:
+        return None
+    dims = tuple(shape)
+    if any(type(dim) is not int or dim < 1 for dim in dims):
+        return None
+    return (dims[0], dims[1], dims[2])
+
+
+def validate_unigradicon_arguments(
+    *, moving_modality: Modality, fixed_modality: Modality,
+    precision: Precision = "source-fp32", **_: object,
+) -> None:
+    """Validate modalities before the worker reads either volume."""
+    parse_precision(precision)
+    _validate_modalities("unigradicon", moving_modality, fixed_modality)
+
+
+def validate_multigradicon_arguments(
+    *, moving_modality: Modality, fixed_modality: Modality,
+    precision: Precision = "source-fp32", **_: object,
+) -> None:
+    """Validate modalities before the worker reads either volume."""
+    parse_precision(precision)
+    _validate_modalities("multigradicon", moving_modality, fixed_modality)
+
+
+def estimate_peak_bytes(
+    *,
+    arguments: Mapping[str, object],
+    images: Sequence[EstimateImage],
+    device: Mapping[str, object] | None = None,
+    reference_peak_bytes: int | None = None,
+) -> int | None:
+    """Estimate MLX peak bytes from the 175^3 working set plus full-grid MLX buffers."""
+    _ = device
+    if (
+        reference_peak_bytes is None
+        or type(reference_peak_bytes) is not int
+        or reference_peak_bytes < 1
+    ):
+        return None
+    if arguments.get("weights_path") is not None:
+        return None
+    by_param: dict[str, list[EstimateImage]] = {}
+    for item in images:
+        by_param.setdefault(item["parameter"], []).append(item)
+    moving_list = by_param.get("moving_path", [])
+    fixed_list = by_param.get("fixed_path", [])
+    if len(moving_list) != 1 or len(fixed_list) != 1:
+        return None
+    moving_shape = _valid_3d_shape(moving_list[0]["shape"])
+    fixed_shape = _valid_3d_shape(fixed_list[0]["shape"])
+    if moving_shape is None or fixed_shape is None:
+        return None
+    moving_voxels = math.prod(moving_shape)
+    fixed_voxels = math.prod(fixed_shape)
+    extra_voxels = moving_voxels + fixed_voxels
+    if arguments.get("moving_segmentation_path") is not None:
+        seg_list = by_param.get("moving_segmentation_path", [])
+        if len(seg_list) > 1:
+            return None
+        if len(seg_list) == 1:
+            seg_shape = _valid_3d_shape(seg_list[0]["shape"])
+            if seg_shape is None or seg_shape != moving_shape:
+                return None
+        extra_voxels += moving_voxels
+    # Full-resolution float32 arrays materialized on MLX during resize and warping.
+    return reference_peak_bytes + 4 * extra_voxels
+
+
 def _make_declaration(
     variant: Variant, module_name: str, *, label: str, summary: str
 ) -> ModelDeclaration:
@@ -632,6 +713,8 @@ def _make_declaration(
         "label": label,
         "task": "correspondence",
         "run": f"{module_name}:run",
+        "validate_arguments": f"unigradicon_mlx.medmlx:validate_{variant}_arguments",
+        "estimate_peak_bytes": "unigradicon_mlx.medmlx:estimate_peak_bytes",
         "cohort": f"{module_name}:load_model",
         "peak_memory_gb": 3.95,
         "summary": summary,
