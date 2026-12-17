@@ -126,7 +126,7 @@ with load_unigradicon() as model:
 Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `unigradicon` or `multigradicon` from an MCP client. Weights download on first use.
 
 ```sh
-uv tool install --python 3.13 "medmlx[vision,mcp]"
+uv tool install --python 3.13 "medmlx[all,mcp]"
 medmlx describe unigradicon
 ```
 
