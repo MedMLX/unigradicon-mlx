@@ -16,7 +16,7 @@ Deformable registration of 3D CT and MRI, within one modality or across CT and M
 
 <sub>Contrast-enhanced CT of two patients from <a href="https://doi.org/10.7937/TCIA.5FNA-0924">HCC-TACE-Seg</a> (The Cancer Imaging Archive, CC BY 4.0): case HCC_064 registered to case HCC_063 with uniGradICON. Coronal slices through the liver; the outline is the dataset's liver segmentation of the fixed CT.</sub>
 
-[Model guide](https://medmlx.org/models/unigradicon-mlx/) · [Weights](https://huggingface.co/MedMLX/unigradicon-mlx) · [Original model](https://github.com/uncbiag/uniGradICON)
+[Model guide](https://medmlx.org/models/unigradicon-mlx/) · [Get started with MedMLX](https://medmlx.org/get-started/) · [Weights](https://huggingface.co/MedMLX/unigradicon-mlx) · [Original model](https://github.com/uncbiag/uniGradICON)
 
 </div>
 
