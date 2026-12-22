@@ -36,7 +36,7 @@ keywords = [
   "multigradicon",
 ]
 dependencies = [
-  "medmlx-core[nifti]>=0.3.8,<0.4",
+  "medmlx-core[nifti]>=0.3.10,<0.4",
   "mlx>=0.32.5,<0.33; platform_system == 'Darwin' and platform_machine == 'arm64'",
   "nibabel>=5.4.2,<6",
   "numpy>=2.0,<3",
@@ -70,6 +70,10 @@ dev = [
 [tool.uv]
 environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 required-environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
+
+# Use the shared cache cap until medmlx-core 0.3.10 is on PyPI.
+[tool.uv.sources]
+medmlx-core = { git = "https://github.com/MedMLX/medmlx.git", rev = "8432d13edfd154134b60619c7c6ec3488b26f691", subdirectory = "packages/core" }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/unigradicon_mlx"]

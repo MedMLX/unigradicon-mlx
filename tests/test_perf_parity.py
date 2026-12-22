@@ -25,7 +25,7 @@ from unigradicon_mlx.model import (
     load_weights,
 )
 from unigradicon_mlx.ops import grid_sample_3d_border, identity_grid_3d
-from unigradicon_mlx.precision import apply_cache_limit, parse_precision, resolve_run_cache_limit
+from unigradicon_mlx.precision import apply_cache_limit, parse_precision
 
 mx = import_mlx()
 
@@ -283,13 +283,11 @@ def test_resample_slabbed_multislab_parity_and_bounded_memory() -> None:
 def test_cache_limit_env_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
     """MEDMLX_MLX_CACHE_LIMIT_MB accepts integer MiB or 'unlimited' and rejects bad values."""
     monkeypatch.setenv("MEDMLX_MLX_CACHE_LIMIT_MB", "256")
-    assert resolve_run_cache_limit(512 * 1024**2) == 256 * 1024**2
     assert apply_cache_limit(mx) == 256 * 1024**2
 
     monkeypatch.setenv("MEDMLX_MLX_CACHE_LIMIT_MB", "unlimited")
-    assert resolve_run_cache_limit(512 * 1024**2) is None
     assert apply_cache_limit(mx) is None
 
     monkeypatch.setenv("MEDMLX_MLX_CACHE_LIMIT_MB", "²")
     with pytest.raises(InvalidInputError, match="MEDMLX_MLX_CACHE_LIMIT_MB"):
-        resolve_run_cache_limit(512 * 1024**2)
+        apply_cache_limit(mx)

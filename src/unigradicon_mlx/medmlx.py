@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, cast
@@ -17,17 +16,16 @@ from medmlx_core.files import PathLike, input_file, output_targets, publish
 from medmlx_core.geometry import same_grid
 from medmlx_core.outputs import Artifact, artifact
 from medmlx_core.outputs import RunResult as _RunResult
-from medmlx_core.runtime import import_mlx
+from medmlx_core.runtime import bounded_cache_limit, import_mlx
 from medmlx_core.timing import measure_stage
 from medmlx_core.transforms import axis_codes, orient
 from medmlx_core.volumes import Volume, read_volume, save_nifti, write_like
 from medmlx_core.weights import model_folder, weights_revision
 from numpy.typing import NDArray
 
-from unigradicon_mlx.precision import Precision, parse_precision, resolve_run_cache_limit
+from unigradicon_mlx.precision import Precision, parse_precision
 
 if TYPE_CHECKING:
-    from medmlx_core.typing import MlxRuntime
     from mlx.core import array
 
     from unigradicon_mlx.model import UniGradICONNet
@@ -246,22 +244,6 @@ _SLAB = 8
 _CACHE_LIMIT = 512 * 1024**2
 
 
-@contextmanager
-def _cache_limited(mx: MlxRuntime) -> Generator[None]:
-    """Cap MLX's buffer cache for one run and restore the caller's limit."""
-    limit = resolve_run_cache_limit(_CACHE_LIMIT)
-    if limit is None:
-        yield
-        return
-    previous = mx.set_cache_limit(limit)
-    try:
-        if previous < limit:
-            mx.set_cache_limit(previous)
-        yield
-    finally:
-        mx.set_cache_limit(previous)
-
-
 # NIfTI vector images store ITK's LPS components; flip RAS x and y to match.
 _RAS_TO_LPS = np.array([-1.0, -1.0, 1.0], dtype=np.float32)
 
@@ -454,7 +436,7 @@ def _execute_prepared(
     from unigradicon_mlx.model import NETWORK_SHAPE
     from unigradicon_mlx.ops import trilinear_resize_3d
 
-    with _cache_limited(mx):
+    with bounded_cache_limit(mx, _CACHE_LIMIT):
         with measure_stage("preprocessing"):
             mov_175 = trilinear_resize_3d(
                 mx.array(prepared.mov_norm)[None, ..., None],
