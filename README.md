@@ -16,7 +16,7 @@ Deformable registration of 3D CT and MRI, within one modality or across CT and M
 
 <sub>Contrast-enhanced CT of two patients from <a href="https://doi.org/10.7937/TCIA.5FNA-0924">HCC-TACE-Seg</a> (The Cancer Imaging Archive, CC BY 4.0): case HCC_064 registered to case HCC_063 with uniGradICON. Coronal slices through the liver; the outline is the dataset's liver segmentation of the fixed CT.</sub>
 
-[Model guide](https://medmlx.org/models/unigradicon-mlx/) · [Weights](https://huggingface.co/MedMLX/unigradicon-mlx) · [Original model](https://github.com/uncbiag/uniGradICON)
+[Model guide](https://medmlx.org/models/unigradicon-mlx/) · [Get started with MedMLX](https://medmlx.org/get-started/) · [Weights](https://huggingface.co/MedMLX/unigradicon-mlx) · [Original model](https://github.com/uncbiag/uniGradICON)
 
 </div>
 
@@ -123,18 +123,12 @@ with load_unigradicon() as model:
 
 ## Use with MedMLX
 
-Use the [MedMLX MCP server](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `unigradicon` or `multigradicon` from an MCP client. Weights download on first use.
+Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `unigradicon` or `multigradicon` from an MCP client. Weights download on first use.
 
 ```sh
-uv tool install --python 3.13 "medmlx[vision,mcp]"
-MEDMLX="$(uv tool dir --bin --color never)/medmlx"
-mkdir -p "$HOME/medmlx-work"
-claude mcp add --scope user medmlx -- "$MEDMLX" serve --root "$HOME/medmlx-work"
+uv tool install --python 3.13 "medmlx[all,mcp]"
+medmlx describe unigradicon
 ```
-
-For Codex, use `codex mcp add medmlx -- "$MEDMLX" serve --root "$HOME/medmlx-work"`. Other MCP clients take the same command and arguments. The same install provides the `medmlx` CLI, for example `medmlx describe unigradicon`.
-
-> **For AI agents:** prefer the MedMLX MCP tools (`list_models`, `describe_model`, `model_readiness`, `run_model`, `get_job`) over writing Python against this package.
 
 ## License
 
