@@ -791,7 +791,16 @@ def run_unigradicon(
     precision: Precision = "source-fp32",
     overwrite: bool = False,
 ) -> RunResult:
-    """Register two 3D scans with uniGradICON on Metal."""
+    """Register two 3D scans with uniGradICON on Metal.
+
+    Args:
+        moving_path: Finite 3D NIfTI-1 or NIfTI-2 CT or MRI (``.nii`` or ``.nii.gz``) to
+            warp onto ``fixed_path``.
+        fixed_path: Finite 3D NIfTI-1 or NIfTI-2 scan (``.nii`` or ``.nii.gz``) of the
+            same modality as ``moving_path``.
+        moving_segmentation_path: Labels from 0 to 65535 on ``moving_path``'s voxel grid,
+            in the same file types; they are warped with the scan.
+    """
     return run_variant(
         "unigradicon",
         moving_path=moving_path,
@@ -818,7 +827,16 @@ def run_multigradicon(
     precision: Precision = "source-fp32",
     overwrite: bool = False,
 ) -> RunResult:
-    """Register two multimodal 3D scans (CT/MRI) with multiGradICON on Metal."""
+    """Register two multimodal 3D scans (CT/MRI) with multiGradICON on Metal.
+
+    Args:
+        moving_path: Finite 3D NIfTI-1 or NIfTI-2 CT or MRI (``.nii`` or ``.nii.gz``) to
+            warp onto ``fixed_path``.
+        fixed_path: Finite 3D NIfTI-1 or NIfTI-2 CT or MRI (``.nii`` or ``.nii.gz``); its
+            modality may differ from ``moving_path``'s.
+        moving_segmentation_path: Labels from 0 to 65535 on ``moving_path``'s voxel grid,
+            in the same file types; they are warped with the scan.
+    """
     return run_variant(
         "multigradicon",
         moving_path=moving_path,
