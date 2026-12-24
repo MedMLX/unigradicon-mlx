@@ -7,7 +7,7 @@ Deformable registration of 3D CT and MRI, within one modality or across CT and M
 [![PyPI](https://img.shields.io/pypi/v/unigradicon-mlx)](https://pypi.org/project/unigradicon-mlx/)
 [![Python](https://img.shields.io/pypi/pyversions/unigradicon-mlx)](https://pypi.org/project/unigradicon-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/unigradicon-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/unigradicon-mlx/blob/v0.1.0/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/unigradicon-mlx/blob/v0.2.0/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/unigradicon-mlx)
 [![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
@@ -34,7 +34,7 @@ Deformable registration of 3D CT and MRI, within one modality or across CT and M
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
-uv pip install "unigradicon-mlx>=0.1.0"
+uv pip install "unigradicon-mlx>=0.2.0"
 ```
 
 ## Run
@@ -132,4 +132,4 @@ medmlx describe unigradicon
 
 ## License
 
-[Apache-2.0](https://github.com/MedMLX/unigradicon-mlx/blob/v0.1.0/LICENSE). See [third-party notices](https://github.com/MedMLX/unigradicon-mlx/blob/v0.1.0/THIRD_PARTY_NOTICES.md). The uniGradICON and multiGradICON weights by the University of North Carolina at Chapel Hill are Apache-2.0.
+[Apache-2.0](https://github.com/MedMLX/unigradicon-mlx/blob/v0.2.0/LICENSE). See [third-party notices](https://github.com/MedMLX/unigradicon-mlx/blob/v0.2.0/THIRD_PARTY_NOTICES.md). The uniGradICON and multiGradICON weights by the University of North Carolina at Chapel Hill are Apache-2.0.
