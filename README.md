@@ -96,7 +96,7 @@ with load_unigradicon() as model:
 | --- | --- |
 | `moving_path` | 3D NIfTI (`.nii` or `.nii.gz`) to register |
 | `fixed_path` | 3D NIfTI that defines the output grid |
-| `moving_modality`, `fixed_modality` | `"ct"`, windowed to −1000 to 1000 HU, or `"mri"`, scaled from the minimum to the 99th percentile |
+| `moving_modality`, `fixed_modality` | Use `"ct"` (−1000 to 1000 HU) or `"mri"` (minimum to 99th percentile) for each scan. uniGradICON requires the same modality for both scans. Use multiGradICON for a CT and MRI pair. |
 | `moving_segmentation_path` | Optional integer label map (0 to 65535) on the moving grid, warped with nearest-neighbor interpolation |
 | `output_dir` | Directory for `warped_moving.nii.gz`, `displacement_field.nii.gz` and, with a label map, `warped_segmentation.nii.gz`; created if missing |
 | `weights_path` | Optional folder containing `unigradicon.safetensors` or `multigradicon.safetensors` |
