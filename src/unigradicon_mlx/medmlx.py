@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, cast
 
@@ -76,14 +76,12 @@ type RunResult = _RunResult[Details]
 class _PreparedRegistration:
     moving_modality: Modality
     fixed_modality: Modality
-    moving_img: Volume[np.float32]
+    moving_shape: tuple[int, ...]
     fixed_img: Volume[np.float32]
     moving_zyx: NDArray[np.float32]
-    fixed_zyx: NDArray[np.float32]
     moving_affine: NDArray[np.float64]
-    fixed_affine: NDArray[np.float64]
-    mov_norm: NDArray[np.float32]
-    fix_norm: NDArray[np.float32]
+    moving_175: array
+    fixed_175: array
     segmentation_zyx: NDArray[np.float32] | None
     targets: dict[str, Path]
 
@@ -100,10 +98,10 @@ def _prepare_registration_inputs(
     overwrite: bool,
 ) -> _PreparedRegistration:
     _validate_modalities(variant, moving_modality, fixed_modality)
-    moving_file = _nifti_file("moving_path", moving_path)
-    fixed_file = _nifti_file("fixed_path", fixed_path)
+    moving_file = input_file("moving_path", moving_path)
+    fixed_file = input_file("fixed_path", fixed_path)
     segmentation_file = (
-        _nifti_file("moving_segmentation_path", moving_segmentation_path)
+        input_file("moving_segmentation_path", moving_segmentation_path)
         if moving_segmentation_path is not None
         else None
     )
@@ -118,51 +116,67 @@ def _prepare_registration_inputs(
     )
     targets = output_targets(output_dir, reserved, overwrite=overwrite, inputs=inputs)
 
-    moving_img, moving_zyx = _load_3d_nifti(moving_file, "moving_path")
-    fixed_img, fixed_zyx = _load_3d_nifti(fixed_file, "fixed_path")
-    raw_moving_affine = np.asarray(moving_img.affine, dtype=np.float64)
-    fixed_affine = np.asarray(fixed_img.affine, dtype=np.float64)
-    moving_affine = raw_moving_affine
+    moving_img = _load_3d_nifti(moving_file, "moving_path")
+    fixed_img = _load_3d_nifti(fixed_file, "fixed_path")
+    moving_xyz = moving_img.data
+    moving_affine = moving_img.affine
     segmentation_xyz = (
         _moving_labels_xyz(segmentation_file, moving_img)
         if segmentation_file is not None
         else None
     )
-    moving_codes = axis_codes(raw_moving_affine)
-    fixed_codes = axis_codes(fixed_affine)
+    moving_codes = axis_codes(moving_img.affine)
+    fixed_codes = axis_codes(fixed_img.affine)
     if moving_codes != fixed_codes:
         oriented_moving, moving_affine = orient(
-            moving_img.data[None], raw_moving_affine, fixed_codes,
+            moving_img.data[None], moving_img.affine, fixed_codes,
         )
-        moving_zyx = np.ascontiguousarray(
-            np.asarray(oriented_moving[0], dtype=np.float32).transpose(2, 1, 0)
-        )
+        moving_xyz = oriented_moving[0]
+        del oriented_moving
         if segmentation_xyz is not None:
             oriented_seg, _ = orient(
-                segmentation_xyz[None], raw_moving_affine, fixed_codes,
+                segmentation_xyz[None], moving_img.affine, fixed_codes,
             )
-            segmentation_xyz = np.ascontiguousarray(oriented_seg[0], dtype=np.float32)
+            segmentation_xyz = oriented_seg[0]
+            del oriented_seg
     segmentation_zyx = (
         np.ascontiguousarray(segmentation_xyz.transpose(2, 1, 0), dtype=np.float32)
         if segmentation_xyz is not None
         else None
     )
-    mov_norm = preprocess_intensity(moving_zyx, moving_modality)
-    fix_norm = preprocess_intensity(fixed_zyx, fixed_modality)
+    # ICON uses (Z, Y, X). Only the moving scan is sampled at full resolution.
+    moving_zyx = np.ascontiguousarray(moving_xyz.T, dtype=np.float32)
+    moving_shape = moving_img.data.shape
+    del moving_img, moving_xyz, segmentation_xyz
+    with bounded_cache_limit(import_mlx(), _CACHE_LIMIT):
+        moving_175 = _network_input(moving_zyx, moving_modality)
+        fixed_175 = _network_input(fixed_img.data.T, fixed_modality)
+    # write_like needs the original grid and header, but only reads the data shape.
+    fixed_grid = replace(fixed_img, data=np.broadcast_to(np.float32(0), fixed_img.data.shape))
     return _PreparedRegistration(
         moving_modality=moving_modality,
         fixed_modality=fixed_modality,
-        moving_img=moving_img,
-        fixed_img=fixed_img,
+        moving_shape=moving_shape,
+        fixed_img=fixed_grid,
         moving_zyx=moving_zyx,
-        fixed_zyx=fixed_zyx,
         moving_affine=moving_affine,
-        fixed_affine=fixed_affine,
-        mov_norm=mov_norm,
-        fix_norm=fix_norm,
+        moving_175=moving_175,
+        fixed_175=fixed_175,
         segmentation_zyx=segmentation_zyx,
         targets=targets,
     )
+
+
+def _network_input(volume_zyx: NDArray[np.float32], modality: Modality) -> array:
+    """Finish resizing each scan before allocating the next full-size normalized array."""
+    from unigradicon_mlx.model import NETWORK_SHAPE
+    from unigradicon_mlx.ops import trilinear_resize_3d
+
+    mx = import_mlx()
+    normalized = preprocess_intensity(volume_zyx, modality)
+    resized = trilinear_resize_3d(mx.array(normalized)[None, ..., None], NETWORK_SHAPE)
+    mx.eval(resized)
+    return resized
 
 
 def preprocess_intensity(
@@ -181,33 +195,20 @@ def preprocess_intensity(
             raise InvalidInputError("MRI input volume has constant intensity")
     else:
         raise InvalidInputError(f"modality must be 'ct' or 'mri', got {modality!r}")
-    clamped = np.clip(volume_zyx, low, high)
-    normalized = ((clamped - low) / (high - low)).astype(np.float32)
+    normalized = np.clip(volume_zyx, low, high)
+    normalized -= low
+    normalized /= high - low
     if float(np.max(normalized)) == float(np.min(normalized)):
         raise InvalidInputError(f"{modality.upper()} volume is constant after normalization")
     return normalized
 
 
-def _check_nifti_suffix(role: str, value: object) -> None:
-    """Require a ``.nii`` or ``.nii.gz`` file name without touching the filesystem."""
-    if not isinstance(value, str | Path):
-        raise InvalidInputError(f"{role} must be a path")
-    path = Path(value)
-    if not path.name.lower().endswith((".nii", ".nii.gz")):
-        raise InvalidInputError(f"{role} must be a .nii or .nii.gz file: {path}")
-
-
-def _nifti_file(role: str, value: PathLike) -> Path:
-    path = input_file(role, value)
-    _check_nifti_suffix(role, path)
-    return path
-
-
-def _load_3d_nifti(path: Path, role: str) -> tuple[Volume[np.float32], NDArray[np.float32]]:
+def _load_3d_nifti(path: Path, role: str) -> Volume[np.float32]:
     vol = read_volume(path, role=role, dtype=np.float32)
-    # Transpose NIfTI (X, Y, Z) to ICON's (Z, Y, X) array order.
-    zyx = np.ascontiguousarray(np.asarray(vol.data, dtype=np.float32).transpose(2, 1, 0))
-    return vol, zyx
+    # With both codes unset, NiBabel guesses the axes and can mirror a scan.
+    if vol.sform_code == 0 and vol.qform_code == 0:
+        raise InvalidInputError(f"{role} requires a coded NIfTI sform or qform")
+    return vol
 
 
 def _validate_modalities(
@@ -410,7 +411,7 @@ def resample_on_fixed_grid(
 
 def _open_network(
     variant: Variant, *, weights_path: PathLike | None, precision: Precision,
-) -> tuple[Path, str | None, UniGradICONNet]:
+) -> tuple[str | None, UniGradICONNet]:
     if weights_path is None:
         import_mlx()
     folder = model_folder(variant, weights_path)
@@ -422,7 +423,7 @@ def _open_network(
         from unigradicon_mlx.model import load_weights
 
         net = load_weights(weights_file, precision=precision)
-    return folder, revision, net
+    return revision, net
 
 
 def _execute_prepared(
@@ -435,49 +436,26 @@ def _execute_prepared(
 ) -> RunResult:
     mx = import_mlx()
 
-    from unigradicon_mlx.model import NETWORK_SHAPE
-    from unigradicon_mlx.ops import trilinear_resize_3d
-
-    with bounded_cache_limit(mx, _CACHE_LIMIT):
-        with measure_stage("preprocessing"):
-            mov_175 = trilinear_resize_3d(
-                mx.array(prepared.mov_norm)[None, ..., None],
-                NETWORK_SHAPE,
-                align_corners=False,
-            )
-            fix_175 = trilinear_resize_3d(
-                mx.array(prepared.fix_norm)[None, ..., None],
-                NETWORK_SHAPE,
-                align_corners=False,
-            )
-            mx.eval(mov_175, fix_175)
-
-        with measure_stage("inference"):
-            phi_175 = net.predict_phi(mov_175, fix_175)
-            del mov_175, fix_175
-            fixed_shape_zyx = (
-                prepared.fixed_zyx.shape[0],
-                prepared.fixed_zyx.shape[1],
-                prepared.fixed_zyx.shape[2],
-            )
-            warped_zyx, warped_segmentation_zyx, field_zyx, mean_mm, max_mm = (
-                resample_on_fixed_grid(
-                    phi_175,
-                    prepared.moving_zyx,
-                    prepared.segmentation_zyx,
-                    fixed_shape_zyx,
-                    prepared.moving_affine,
-                    prepared.fixed_affine,
-                )
-            )
-
     fixed_img = prepared.fixed_img
-    moving_img = prepared.moving_img
+    x, y, z = fixed_img.data.shape
+    with bounded_cache_limit(mx, _CACHE_LIMIT), measure_stage("inference"):
+        phi_175 = net.predict_phi(prepared.moving_175, prepared.fixed_175)
+        warped_zyx, warped_segmentation_zyx, field_zyx, mean_mm, max_mm = (
+            resample_on_fixed_grid(
+                phi_175,
+                prepared.moving_zyx,
+                prepared.segmentation_zyx,
+                (z, y, x),
+                prepared.moving_affine,
+                fixed_img.affine,
+            )
+        )
+
     targets = prepared.targets
-    fixed_affine = prepared.fixed_affine
-    warped_xyz = np.ascontiguousarray(warped_zyx.transpose(2, 1, 0), dtype=np.float32)
+    fixed_affine = fixed_img.affine
+    warped_xyz = warped_zyx.T
     # ITK's NIfTI vector layout: (X, Y, Z, 1, 3) with LPS components and intent "vector".
-    field_xyz = np.ascontiguousarray(field_zyx.transpose(2, 1, 0, 3)[:, :, :, None, :])
+    field_xyz = field_zyx.transpose(2, 1, 0, 3)[:, :, :, None, :]
     field_img = nib.Nifti1Image(field_xyz, fixed_affine)
     field_view = cast(_VectorFieldImage, field_img)
     field_view.header.set_data_dtype(np.float32)
@@ -512,9 +490,7 @@ def _execute_prepared(
         label_dtype: type[np.uint8] | type[np.uint16] = (
             np.uint8 if max_label <= 255 else np.uint16
         )
-        warped_segmentation_xyz = np.ascontiguousarray(
-            warped_segmentation_zyx.transpose(2, 1, 0), dtype=label_dtype
-        )
+        warped_segmentation_xyz = warped_segmentation_zyx.T
 
         def _write_segmentation(p: Path) -> None:
             write_like(p, warped_segmentation_xyz, fixed_img, dtype=label_dtype)
@@ -538,7 +514,7 @@ def _execute_prepared(
         "moving_modality": prepared.moving_modality,
         "fixed_modality": prepared.fixed_modality,
         "fixed_shape": list(fixed_img.data.shape),
-        "moving_shape": list(moving_img.data.shape),
+        "moving_shape": list(prepared.moving_shape),
         "mean_displacement_mm": round(mean_mm, 3),
         "max_displacement_mm": round(max_mm, 3),
     }
@@ -565,7 +541,7 @@ class RegistrationModel(LoadedModel["UniGradICONNet"]):
     ) -> None:
         self._variant: Variant = variant
         self._precision: Precision = parse_precision(precision, PRECISION_TIERS)
-        self._folder, self._revision, net = _open_network(
+        self._revision, net = _open_network(
             variant, weights_path=weights_path, precision=self._precision
         )
         super().__init__(net, import_mlx())
@@ -675,9 +651,17 @@ def estimate_peak_bytes(
     return reference_peak_bytes + 4 * extra_voxels
 
 
-def _make_declaration(
-    variant: Variant, module_name: str, *, label: str, summary: str
-) -> ModelDeclaration:
+def build_declaration(variant: Variant, module_name: str) -> ModelDeclaration:
+    """Build the MedMLX declaration for either registration network."""
+    if variant == "unigradicon":
+        label = "uniGradICON 3D registration"
+        summary = "Universal 3D deformable image registration (CT or MRI) and label-map warping."
+    else:
+        label = "multiGradICON multimodal 3D registration"
+        summary = (
+            "Multimodal 3D deformable registration (CT-to-MRI, MRI-to-CT, CT, MRI) "
+            "and label-map warping."
+        )
     return {
         "id": variant,
         "label": label,
@@ -737,7 +721,7 @@ def run_variant(
             moving_segmentation_path=moving_segmentation_path,
             overwrite=overwrite,
         )
-    _, revision, net = _open_network(
+    revision, net = _open_network(
         variant, weights_path=weights_path, precision=parsed_precision
     )
     try:
@@ -781,13 +765,23 @@ def run_unigradicon(
 ) -> RunResult:
     """Register two 3D scans with uniGradICON on Metal.
 
+    Both scans require a coded NIfTI sform or qform.
+
     Args:
         moving_path: Finite 3D NIfTI-1 or NIfTI-2 CT or MRI (``.nii`` or ``.nii.gz``) to
             warp onto ``fixed_path``.
         fixed_path: Finite 3D NIfTI-1 or NIfTI-2 scan (``.nii`` or ``.nii.gz``) of the
             same modality as ``moving_path``.
         moving_segmentation_path: Labels from 0 to 65535 on ``moving_path``'s voxel grid,
-            in the same file types; they are warped with the scan.
+            warped with nearest-neighbor interpolation.
+        output_dir: Directory for the warped scan, displacement field in millimeters
+            and optional labels, all on the fixed grid.
+        moving_modality: Intensity normalization for the moving scan (ct or mri).
+        fixed_modality: Intensity normalization for the fixed scan (ct or mri).
+        weights_path: Folder with the converted checkpoint. Omit to download it.
+        precision: source-fp32 uses float32 throughout. fast-fp16 uses float16
+            convolutions and keeps displacement and warping in float32.
+        overwrite: Allow replacement of existing outputs.
     """
     return run_variant(
         "unigradicon",
@@ -817,13 +811,23 @@ def run_multigradicon(
 ) -> RunResult:
     """Register two multimodal 3D scans (CT/MRI) with multiGradICON on Metal.
 
+    Both scans require a coded NIfTI sform or qform.
+
     Args:
         moving_path: Finite 3D NIfTI-1 or NIfTI-2 CT or MRI (``.nii`` or ``.nii.gz``) to
             warp onto ``fixed_path``.
         fixed_path: Finite 3D NIfTI-1 or NIfTI-2 CT or MRI (``.nii`` or ``.nii.gz``); its
             modality may differ from ``moving_path``'s.
         moving_segmentation_path: Labels from 0 to 65535 on ``moving_path``'s voxel grid,
-            in the same file types; they are warped with the scan.
+            warped with nearest-neighbor interpolation.
+        output_dir: Directory for the warped scan, displacement field in millimeters
+            and optional labels, all on the fixed grid.
+        moving_modality: Intensity normalization for the moving scan (ct or mri).
+        fixed_modality: Intensity normalization for the fixed scan (ct or mri).
+        weights_path: Folder with the converted checkpoint. Omit to download it.
+        precision: source-fp32 uses float32 throughout. fast-fp16 uses float16
+            convolutions and keeps displacement and warping in float32.
+        overwrite: Allow replacement of existing outputs.
     """
     return run_variant(
         "multigradicon",
@@ -836,24 +840,4 @@ def run_multigradicon(
         weights_path=weights_path,
         precision=precision,
         overwrite=overwrite,
-    )
-
-
-def build_declaration(variant: Variant, module_name: str) -> ModelDeclaration:
-    """Build the MedMLX declaration for ``unigradicon`` or ``multigradicon``."""
-    if variant == "unigradicon":
-        return _make_declaration(
-            "unigradicon",
-            module_name,
-            label="uniGradICON 3D registration",
-            summary="Universal 3D deformable image registration (CT or MRI) and label-map warping.",
-        )
-    return _make_declaration(
-        "multigradicon",
-        module_name,
-        label="multiGradICON multimodal 3D registration",
-        summary=(
-            "Multimodal 3D deformable registration (CT-to-MRI, MRI-to-CT, CT, MRI) "
-            "and label-map warping."
-        ),
     )

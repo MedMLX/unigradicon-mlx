@@ -118,8 +118,10 @@ with load_unigradicon() as model:
 ### Limits
 
 - **Instance optimization:** upstream refines each pair with 50 iterations by default
-  (`--io_iterations 50`). This runtime returns the network prediction, which matches
-  upstream `unigradicon-register --io_iterations None`.
+  (`--io_iterations 50`). This runtime skips that step, as in `--io_iterations None`.
+- **Orientation:** Both scans need a coded NIfTI sform or qform. Unlike upstream,
+  this runtime reorients the moving scan and its labels to the fixed scan’s axes
+  before registration.
 
 ## Use with MedMLX
 

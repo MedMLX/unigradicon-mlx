@@ -5,12 +5,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+import nibabel as nib
 import numpy as np
 import pytest
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError
 from medmlx_core.runtime import import_mlx
 from medmlx_core.transforms import orient
-from medmlx_core.volumes import read_volume, write_volume
+from medmlx_core.volumes import read_volume, save_nifti, write_volume
 from mlx import nn
 
 if TYPE_CHECKING:
@@ -38,7 +39,7 @@ def test_identity_grid_and_grid_sample_border() -> None:
     """Identity sampling reproduces the input and out-of-bounds coordinates clamp to border."""
     vol = mx.array(np.arange(24, dtype=np.float32).reshape(1, 2, 3, 4, 1))
     grid = identity_grid_3d((2, 3, 4))
-    sampled = grid_sample_3d_border(vol, grid, mode="bilinear")
+    sampled = grid_sample_3d_border(vol, grid)
     mx.eval(sampled)
     np.testing.assert_allclose(
         np.asarray(sampled, dtype=np.float32), np.asarray(vol, dtype=np.float32), atol=1e-6
@@ -46,16 +47,10 @@ def test_identity_grid_and_grid_sample_border() -> None:
 
     # Coordinate (-1, -1, -1) clamps to (0, 0, 0); (2, 2, 2) clamps to (1, 2, 3).
     far_grid = mx.array(np.array([[[[[-1.0, -1.0, -1.0], [2.0, 2.0, 2.0]]]]], dtype=np.float32))
-    clamped = grid_sample_3d_border(vol, far_grid, mode="bilinear")
+    clamped = grid_sample_3d_border(vol, far_grid)
     mx.eval(clamped)
     np.testing.assert_allclose(
         np.asarray(clamped, dtype=np.float32).ravel(), [0.0, 23.0], atol=1e-6
-    )
-
-    nearest = grid_sample_3d_border(vol, far_grid, mode="nearest")
-    mx.eval(nearest)
-    np.testing.assert_allclose(
-        np.asarray(nearest, dtype=np.float32).ravel(), [0.0, 23.0], atol=1e-6
     )
 
 
@@ -78,7 +73,7 @@ def test_avg_pool3d_ceil2_and_trilinear_ops() -> None:
     mx.eval(up)
     assert up.shape == (1, 4, 4, 4, 1)
 
-    resized = trilinear_resize_3d(x, (4, 6, 8), align_corners=True)
+    resized = trilinear_resize_3d(x, (4, 6, 8))
     mx.eval(resized)
     assert resized.shape == (1, 4, 6, 8, 2)
     np.testing.assert_allclose(np.asarray(resized, dtype=np.float32), 3.0, atol=1e-6)
@@ -341,6 +336,24 @@ def test_run_validates_inputs_before_weight_lookup(
             moving_modality="ct",
             fixed_modality="ct",
             weights_path=absent_weights,
+        )
+
+
+@pytest.mark.parametrize("uncoded", ["moving", "fixed"])
+def test_registration_requires_coded_orientation(tmp_path: Path, uncoded: str) -> None:
+    data = np.arange(120, dtype=np.float32).reshape(4, 5, 6)
+    for role in ("moving", "fixed"):
+        affine = None if role == uncoded else np.eye(4)
+        save_nifti(nib.Nifti1Image(data, affine), tmp_path / f"{role}.nii")
+
+    with pytest.raises(InvalidInputError, match=f"{uncoded}_path"):
+        run_unigradicon(
+            moving_path=tmp_path / "moving.nii",
+            fixed_path=tmp_path / "fixed.nii",
+            moving_modality="ct",
+            fixed_modality="ct",
+            weights_path=tmp_path / "missing",
+            output_dir=tmp_path / "out",
         )
 
 

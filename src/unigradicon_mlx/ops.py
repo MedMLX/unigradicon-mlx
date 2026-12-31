@@ -49,20 +49,13 @@ def avg_pool3d_ceil2(x: array) -> array:
     return summed / counts
 
 
-def _resize_1d_linear(x: array, axis: int, out_size: int, *, align_corners: bool) -> array:
+def _resize_1d_linear(x: array, axis: int, out_size: int) -> array:
     in_size = x.shape[axis]
     if in_size == out_size:
         return x
-    if align_corners:
-        if out_size == 1:
-            coords = mx.zeros((1,), dtype=mx.float32)
-        else:
-            step = float(in_size - 1) / float(out_size - 1)
-            coords = mx.arange(out_size, dtype=mx.float32) * step
-    else:
-        scale = float(in_size) / float(out_size)
-        coords = (mx.arange(out_size, dtype=mx.float32) + 0.5) * scale - 0.5
-        coords = mx.clip(coords, 0.0, float(in_size - 1))
+    scale = float(in_size) / float(out_size)
+    coords = (mx.arange(out_size, dtype=mx.float32) + 0.5) * scale - 0.5
+    coords = mx.clip(coords, 0.0, float(in_size - 1))
     i0 = mx.floor(coords).astype(mx.int32)
     i1 = mx.minimum(i0 + 1, in_size - 1)
     frac = coords - i0.astype(mx.float32)
@@ -75,18 +68,18 @@ def _resize_1d_linear(x: array, axis: int, out_size: int, *, align_corners: bool
 
 
 def trilinear_resize_3d(
-    x: array, size: tuple[int, int, int], *, align_corners: bool = False
+    x: array, size: tuple[int, int, int]
 ) -> array:
-    """Separable 3D trilinear resize on ``(N, D, H, W, C)`` matching ``F.interpolate``."""
-    out = _resize_1d_linear(x, 1, size[0], align_corners=align_corners)
-    out = _resize_1d_linear(out, 2, size[1], align_corners=align_corners)
-    return _resize_1d_linear(out, 3, size[2], align_corners=align_corners)
+    """Separable 3D trilinear resize on ``(N, D, H, W, C)`` with ``align_corners=False``."""
+    out = _resize_1d_linear(x, 1, size[0])
+    out = _resize_1d_linear(out, 2, size[1])
+    return _resize_1d_linear(out, 3, size[2])
 
 
 def trilinear_upsample_2x(x: array) -> array:
     """2x trilinear upsample with ``align_corners=False`` on ``(N, D, H, W, C)``."""
     _, d, h, w, _ = x.shape
-    return trilinear_resize_3d(x, (d * 2, h * 2, w * 2), align_corners=False)
+    return trilinear_resize_3d(x, (d * 2, h * 2, w * 2))
 
 
 _GRID_SAMPLE_THREADS = 256
@@ -172,8 +165,6 @@ def _trilinear_border_kernel(runtime: MlxRuntime) -> MetalKernel:
 def grid_sample_3d_border(
     volume: array,
     coords_01: array,
-    *,
-    mode: str = "bilinear",
 ) -> array:
     """Sample ``volume`` ``(N, D, H, W, C)`` at normalized ``coords_01`` ``(N, Od, Oh, Ow, 3)``.
 
@@ -191,28 +182,12 @@ def grid_sample_3d_border(
         raise ValueError(
             f"Invalid grid_sample_3d_border shapes: volume={volume.shape}, coords={coords_01.shape}"
         )
-    if mode not in ("bilinear", "nearest"):
-        raise ValueError(f"mode must be 'bilinear' or 'nearest', got {mode!r}")
-
     vol_f32 = mx.contiguous(
         volume if volume.dtype == mx.float32 else volume.astype(mx.float32)
     )
     coords_f32 = mx.contiguous(
         coords_01 if coords_01.dtype == mx.float32 else coords_01.astype(mx.float32)
     )
-
-    if mode == "nearest":
-        fz = mx.clip(coords_f32[..., 0] * float(max(d - 1, 0)), 0.0, float(d - 1))
-        fy = mx.clip(coords_f32[..., 1] * float(max(h - 1, 0)), 0.0, float(h - 1))
-        fx = mx.clip(coords_f32[..., 2] * float(max(w - 1, 0)), 0.0, float(w - 1))
-        iz = mx.clip(mx.floor(fz + 0.5).astype(mx.int32), 0, d - 1)
-        iy = mx.clip(mx.floor(fy + 0.5).astype(mx.int32), 0, h - 1)
-        ix = mx.clip(mx.floor(fx + 0.5).astype(mx.int32), 0, w - 1)
-        hw = h * w
-        n_off = mx.arange(n, dtype=mx.int32)[:, None, None, None] * (d * hw)
-        flat = mx.reshape(vol_f32, (n * d * hw, c))
-        idx = mx.reshape(n_off + iz * hw + iy * w + ix, (-1,))
-        return mx.reshape(flat[idx], (n, od, oh, ow, c))
 
     total_voxels = n * od * oh * ow
     grid_x = -(-total_voxels // _GRID_SAMPLE_THREADS) * _GRID_SAMPLE_THREADS

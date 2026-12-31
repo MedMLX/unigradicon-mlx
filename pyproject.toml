@@ -76,10 +76,6 @@ required-environments = ["sys_platform == 'darwin' and platform_machine == 'arm6
 [tool.hatch.build.targets.wheel]
 packages = ["src/unigradicon_mlx"]
 
-[tool.hatch.build.targets.wheel.force-include]
-"THIRD_PARTY_NOTICES.md" = "unigradicon_mlx/THIRD_PARTY_NOTICES.md"
-"LICENSE" = "unigradicon_mlx/LICENSE"
-
 [tool.hatch.build.targets.sdist]
 only-include = [
   "src/unigradicon_mlx",

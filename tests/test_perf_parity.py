@@ -85,7 +85,7 @@ def test_grid_sample_3d_border_metal_matches_reference(
     coords_np = rng.uniform(-0.25, 1.25, size=out_shape).astype(np.float32)
 
     expected = _reference_grid_sample_3d_border(vol_np, coords_np)
-    actual = grid_sample_3d_border(mx.array(vol_np), mx.array(coords_np), mode="bilinear")
+    actual = grid_sample_3d_border(mx.array(vol_np), mx.array(coords_np))
     mx.eval(actual)
     assert actual.dtype == mx.float32
     max_diff = float(np.max(np.abs(np.asarray(actual, dtype=np.float32) - expected)))
@@ -93,7 +93,7 @@ def test_grid_sample_3d_border_metal_matches_reference(
 
     # FP16 inputs still warp and return FP32.
     actual_from_fp16 = grid_sample_3d_border(
-        mx.array(vol_np).astype(mx.float16), mx.array(coords_np).astype(mx.float16), mode="bilinear"
+        mx.array(vol_np).astype(mx.float16), mx.array(coords_np).astype(mx.float16)
     )
     mx.eval(actual_from_fp16)
     assert actual_from_fp16.dtype == mx.float32

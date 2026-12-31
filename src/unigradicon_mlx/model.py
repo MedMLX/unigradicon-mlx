@@ -10,7 +10,7 @@ import mlx.nn as nn
 from medmlx_core.errors import AssetNotReadyError
 from medmlx_core.nax_conv import PackActivation, PackedWeightCache, try_nax_conv3d
 from medmlx_core.precision_tiers import parse_precision
-from medmlx_core.runtime import import_mlx
+from medmlx_core.runtime import apply_default_cache_limit, import_mlx
 
 from unigradicon_mlx.ops import (
     avg_pool3d_ceil2,
@@ -18,7 +18,7 @@ from unigradicon_mlx.ops import (
     identity_grid_3d,
     trilinear_upsample_2x,
 )
-from unigradicon_mlx.precision import PRECISION_TIERS, Precision, apply_cache_limit
+from unigradicon_mlx.precision import PRECISION_TIERS, Precision
 
 if TYPE_CHECKING:
     from mlx.core import array
@@ -251,7 +251,7 @@ class FunctionFromVectorField(nn.Module):
             coords_fp32 = coords if coords.dtype == mx.float32 else coords.astype(mx.float32)
             if is_identity and coords_fp32.shape == disp.shape:
                 return coords_fp32 + disp
-            return coords_fp32 + grid_sample_3d_border(disp, coords_fp32, mode="bilinear")
+            return coords_fp32 + grid_sample_3d_border(disp, coords_fp32)
 
         return transform
 
@@ -293,7 +293,7 @@ class TwoStepRegistration(nn.Module):
     def predict(self, image_a: array, image_b: array) -> Callable[[array, bool], array]:
         ident = identity_grid_3d(self._shape)
         phi = self.netPhi.predict(image_a, image_b)
-        warped_a = grid_sample_3d_border(image_a, phi(ident, True), mode="bilinear")
+        warped_a = grid_sample_3d_border(image_a, phi(ident, True))
         mx.eval(warped_a)
         psi = self.netPsi.predict(warped_a, image_b)
 
@@ -358,7 +358,7 @@ def load_weights(
     tier: Precision = parse_precision(precision, PRECISION_TIERS)
     if not weights_file.is_file():
         raise AssetNotReadyError(f"uniGradICON weights file is missing: {weights_file}")
-    apply_cache_limit(mx)
+    apply_default_cache_limit(mx)
     loaded = mx.load(str(weights_file))
     if not isinstance(loaded, dict):
         raise AssetNotReadyError(f"Expected a tensor mapping in {weights_file}")
