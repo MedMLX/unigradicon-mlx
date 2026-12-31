@@ -21,7 +21,14 @@ from medmlx_core.precision_tiers import parse_precision
 from medmlx_core.runtime import bounded_cache_limit, import_mlx
 from medmlx_core.timing import measure_stage
 from medmlx_core.transforms import axis_codes, orient
-from medmlx_core.volumes import Volume, read_volume, save_nifti, write_like
+from medmlx_core.volumes import (
+    NiftiHeader,
+    Volume,
+    read_volume,
+    save_nifti,
+    set_spatial_forms,
+    write_like,
+)
 from medmlx_core.weights import model_folder, weights_revision
 from numpy.typing import NDArray
 
@@ -36,21 +43,10 @@ Modality = Literal["ct", "mri"]
 Variant = Literal["unigradicon", "multigradicon"]
 
 
-class _VectorFieldHeader(Protocol):
-    """The part of a NiBabel NIfTI-1 header set for the displacement field."""
+class _VectorFieldHeader(NiftiHeader, Protocol):
+    """A volume header with a vector intent."""
 
-    def set_data_dtype(self, datatype: type[np.float32]) -> None: ...
     def set_intent(self, code: str) -> None: ...
-    def set_xyzt_units(self, xyz: str) -> None: ...
-
-
-class _VectorFieldImage(Protocol):
-    """The part of a NiBabel NIfTI-1 image set for the displacement field."""
-
-    @property
-    def header(self) -> _VectorFieldHeader: ...
-    def set_qform(self, affine: NDArray[np.float64], code: int) -> None: ...
-    def set_sform(self, affine: NDArray[np.float64], code: int) -> None: ...
 
 
 class Details(TypedDict):
@@ -426,6 +422,21 @@ def _open_network(
     return revision, net
 
 
+def displacement_image(
+    field_zyx: NDArray[np.float32], fixed_affine: NDArray[np.float64],
+) -> nib.Nifti1Image:
+    """Store LPS displacements on the fixed grid in ITK's (X, Y, Z, 1, 3) layout."""
+    field_xyz = field_zyx.transpose(2, 1, 0, 3)[:, :, :, None, :]
+    image = nib.Nifti1Image(field_xyz, fixed_affine)
+    header = cast(_VectorFieldHeader, image.header)
+    header.set_data_dtype(np.float32)
+    header.set_intent("vector")
+    header.set_xyzt_units("mm")
+    # A qform cannot represent shear. Only code it if it agrees with the sform.
+    set_spatial_forms(header, fixed_affine)
+    return image
+
+
 def _execute_prepared(
     net: UniGradICONNet,
     *,
@@ -452,17 +463,8 @@ def _execute_prepared(
         )
 
     targets = prepared.targets
-    fixed_affine = fixed_img.affine
     warped_xyz = warped_zyx.T
-    # ITK's NIfTI vector layout: (X, Y, Z, 1, 3) with LPS components and intent "vector".
-    field_xyz = field_zyx.transpose(2, 1, 0, 3)[:, :, :, None, :]
-    field_img = nib.Nifti1Image(field_xyz, fixed_affine)
-    field_view = cast(_VectorFieldImage, field_img)
-    field_view.header.set_data_dtype(np.float32)
-    field_view.header.set_intent("vector")
-    field_view.header.set_xyzt_units("mm")
-    field_view.set_qform(fixed_affine, code=1)
-    field_view.set_sform(fixed_affine, code=1)
+    field_img = displacement_image(field_zyx, fixed_img.affine)
 
     def _write_warped(p: Path) -> None:
         write_like(p, warped_xyz, fixed_img, dtype=np.float32)

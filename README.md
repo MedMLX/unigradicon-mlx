@@ -31,6 +31,9 @@ Deformable registration of 3D CT and MRI, within one modality or across CT and M
 
 ## Install
 
+Use Python 3.13 or 3.14 on an Apple Silicon Mac with Metal. In a fresh project folder,
+create a virtual environment with [uv](https://docs.astral.sh/uv/getting-started/installation/).
+
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
@@ -127,9 +130,21 @@ with load_unigradicon() as model:
 
 Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `unigradicon` or `multigradicon` from an MCP client. Weights download on first use.
 
+For the CLI and MCP server, install the `vision` group in an isolated tool
+environment. Skip the install if you already have `medmlx[all,mcp]`.
+
 ```sh
-uv tool install --python 3.13 "medmlx[all,mcp]"
+uv tool install --python 3.13 "medmlx[vision,mcp]>=0.17.0"
+medmlx doctor unigradicon
 medmlx describe unigradicon
+```
+
+Inspect `outputs/cli-registration/warped_moving.nii.gz` and `warped_segmentation.nii.gz` over the fixed CT.
+
+```sh
+medmlx run unigradicon moving_path=moving_ct.nii.gz fixed_path=fixed_ct.nii.gz \
+  moving_modality=ct fixed_modality=ct moving_segmentation_path=moving_liver.nii.gz \
+  output_dir=outputs/cli-registration
 ```
 
 ## License
