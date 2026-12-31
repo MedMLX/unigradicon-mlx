@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import mlx.nn as nn
 import numpy as np
@@ -25,7 +25,7 @@ from unigradicon_mlx.model import (
     load_weights,
 )
 from unigradicon_mlx.ops import grid_sample_3d_border, identity_grid_3d
-from unigradicon_mlx.precision import parse_precision
+from unigradicon_mlx.precision import Precision
 
 mx = import_mlx()
 
@@ -227,7 +227,7 @@ def test_load_weights_folds_batch_norms_and_validates_precision(tmp_path: Path) 
     assert loaded_fp16.regis_net.netPsi.net.lastConv.weight.dtype == mx.float32
 
     with pytest.raises(InvalidInputError, match="precision"):
-        parse_precision("bf16")
+        load_weights(ckpt, precision=cast(Precision, "bf16"))
 
 
 def test_resample_slabbed_multislab_parity_and_bounded_memory() -> None:

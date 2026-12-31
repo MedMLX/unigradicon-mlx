@@ -8,14 +8,8 @@ from typing import TYPE_CHECKING
 
 import mlx.nn as nn
 from medmlx_core.errors import AssetNotReadyError
-from medmlx_core.nax_conv import (
-    PackActivation,
-    PackedWeightCache,
-    nax_available,
-    nax_conv3d,
-    nax_conv3d_beneficial,
-    nax_eligible,
-)
+from medmlx_core.nax_conv import PackActivation, PackedWeightCache, try_nax_conv3d
+from medmlx_core.precision_tiers import parse_precision
 from medmlx_core.runtime import import_mlx
 
 from unigradicon_mlx.ops import (
@@ -24,7 +18,7 @@ from unigradicon_mlx.ops import (
     identity_grid_3d,
     trilinear_upsample_2x,
 )
-from unigradicon_mlx.precision import Precision, apply_cache_limit, parse_precision
+from unigradicon_mlx.precision import PRECISION_TIERS, Precision, apply_cache_limit
 
 if TYPE_CHECKING:
     from mlx.core import array
@@ -96,7 +90,7 @@ class TallUNet2(nn.Module):
 
     def __init__(self, *, precision: Precision = "source-fp32") -> None:
         super().__init__()
-        self._precision: Precision = parse_precision(precision)
+        self._precision: Precision = parse_precision(precision, PRECISION_TIERS)
         self._packed_cache = PackedWeightCache()
         self._bn_state = _FoldedBNState()
         self.downConvs = [
@@ -168,33 +162,16 @@ class TallUNet2(nn.Module):
         leaky_slope: float = 0.01,
         output_scale: float = 1.0,
     ) -> array:
+        bias_fp32 = layer.bias if layer.bias.dtype == mx.float32 else layer.bias.astype(mx.float32)
+        out = try_nax_conv3d(
+            x, layer.weight, bias_fp32, cache=self._packed_cache, layout="ndhwc",
+            activation=activation, leaky_slope=leaky_slope, stride=stride,
+            output_scale=output_scale, fused=activation != "none", mx=mx,
+        )
+        if out is not None:
+            return out
         dtype = x.dtype
         weight = layer.weight if layer.weight.dtype == dtype else layer.weight.astype(dtype)
-        bias_fp32 = layer.bias if layer.bias.dtype == mx.float32 else layer.bias.astype(mx.float32)
-        spatial = (int(x.shape[1]), int(x.shape[2]), int(x.shape[3]))
-        in_ch = int(x.shape[-1])
-        out_ch = int(weight.shape[0])
-        bits = 16 if dtype == mx.float16 else 32
-        fused = activation != "none"
-        if (
-            nax_available(mx)
-            and nax_eligible(weight, layout="ndhwc")
-            and nax_conv3d_beneficial(
-                spatial, in_ch, out_ch, stride=stride, fused=fused, dtype_bits=bits
-            )
-        ):
-            packed = self._packed_cache.get(weight, layout="ndhwc", dtype=dtype, mx=mx)
-            return nax_conv3d(
-                x,
-                packed,
-                bias_fp32,
-                layout="ndhwc",
-                activation=activation,
-                leaky_slope=leaky_slope,
-                stride=stride,
-                output_scale=output_scale,
-                mx=mx,
-            )
         inp = nn.leaky_relu(x, negative_slope=leaky_slope) if activation == "leaky_relu" else x
         bias = layer.bias if layer.bias.dtype == dtype else layer.bias.astype(dtype)
         y = mx.conv3d(inp, weight, stride=stride, padding=1) + bias
@@ -335,7 +312,7 @@ class UniGradICONNet(nn.Module):
 
     def __init__(self, *, precision: Precision = "source-fp32") -> None:
         super().__init__()
-        tier = parse_precision(precision)
+        tier: Precision = parse_precision(precision, PRECISION_TIERS)
         self._precision: Precision = tier
         # Shapes: 175 -> 88 -> 44
         s0 = FunctionFromVectorField(precision=tier)
@@ -378,7 +355,7 @@ def load_weights(
     weights_file: Path, *, precision: Precision = "source-fp32"
 ) -> UniGradICONNet:
     """Load converted SafeTensors weights into an eval-mode ``UniGradICONNet`` with folded BN."""
-    tier = parse_precision(precision)
+    tier: Precision = parse_precision(precision, PRECISION_TIERS)
     if not weights_file.is_file():
         raise AssetNotReadyError(f"uniGradICON weights file is missing: {weights_file}")
     apply_cache_limit(mx)

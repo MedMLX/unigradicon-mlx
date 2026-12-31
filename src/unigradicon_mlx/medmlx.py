@@ -14,8 +14,10 @@ from medmlx_core.declarations import EstimateImage, ModelDeclaration
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError
 from medmlx_core.files import PathLike, input_file, output_targets, publish
 from medmlx_core.geometry import same_grid
+from medmlx_core.loaded_model import LoadedModel
 from medmlx_core.outputs import Artifact, artifact
 from medmlx_core.outputs import RunResult as _RunResult
+from medmlx_core.precision_tiers import parse_precision
 from medmlx_core.runtime import bounded_cache_limit, import_mlx
 from medmlx_core.timing import measure_stage
 from medmlx_core.transforms import axis_codes, orient
@@ -23,7 +25,7 @@ from medmlx_core.volumes import Volume, read_volume, save_nifti, write_like
 from medmlx_core.weights import model_folder, weights_revision
 from numpy.typing import NDArray
 
-from unigradicon_mlx.precision import Precision, parse_precision
+from unigradicon_mlx.precision import PRECISION_TIERS, Precision
 
 if TYPE_CHECKING:
     from mlx.core import array
@@ -549,8 +551,10 @@ def _execute_prepared(
     }
 
 
-class RegistrationModel:
+class RegistrationModel(LoadedModel["UniGradICONNet"]):
     """Reusable uniGradICON or multiGradICON model keeping weights resident on Metal."""
+
+    label = "Registration model"
 
     def __init__(
         self,
@@ -560,11 +564,11 @@ class RegistrationModel:
         precision: Precision = "source-fp32",
     ) -> None:
         self._variant: Variant = variant
-        self._precision: Precision = parse_precision(precision)
+        self._precision: Precision = parse_precision(precision, PRECISION_TIERS)
         self._folder, self._revision, net = _open_network(
             variant, weights_path=weights_path, precision=self._precision
         )
-        self._net: UniGradICONNet | None = net
+        super().__init__(net, import_mlx())
 
     def run(
         self,
@@ -578,9 +582,7 @@ class RegistrationModel:
         overwrite: bool = False,
     ) -> RunResult:
         """Register ``moving_path`` to ``fixed_path`` and write warped NIfTI outputs."""
-        net = self._net
-        if net is None:
-            raise RuntimeError(f"{self._variant} model is closed")
+        net = self.network
         with measure_stage("preprocessing"):
             prepared = _prepare_registration_inputs(
                 self._variant,
@@ -600,20 +602,6 @@ class RegistrationModel:
             prepared=prepared,
         )
 
-    def close(self) -> None:
-        """Release registration weights and clear the MLX cache."""
-        if self._net is not None:
-            mx = import_mlx()
-
-            self._net = None
-            mx.clear_cache()
-
-    def __enter__(self) -> RegistrationModel:
-        return self
-
-    def __exit__(self, *args: object) -> None:
-        self.close()
-
 
 def _valid_3d_shape(shape: Sequence[int]) -> tuple[int, int, int] | None:
     """Return a positive 3D shape tuple or ``None`` if invalid."""
@@ -630,7 +618,7 @@ def validate_unigradicon_arguments(
     precision: Precision = "source-fp32", **_: object,
 ) -> None:
     """Validate modalities before the worker reads either volume."""
-    parse_precision(precision)
+    parse_precision(precision, PRECISION_TIERS)
     _validate_modalities("unigradicon", moving_modality, fixed_modality)
 
 
@@ -639,7 +627,7 @@ def validate_multigradicon_arguments(
     precision: Precision = "source-fp32", **_: object,
 ) -> None:
     """Validate modalities before the worker reads either volume."""
-    parse_precision(precision)
+    parse_precision(precision, PRECISION_TIERS)
     _validate_modalities("multigradicon", moving_modality, fixed_modality)
 
 
@@ -737,7 +725,7 @@ def run_variant(
     overwrite: bool = False,
 ) -> RunResult:
     """Register one 3D NIfTI pair with ``unigradicon`` or ``multigradicon`` on Metal."""
-    parsed_precision = parse_precision(precision)
+    parsed_precision: Precision = parse_precision(precision, PRECISION_TIERS)
     with measure_stage("preprocessing"):
         prepared = _prepare_registration_inputs(
             variant,
