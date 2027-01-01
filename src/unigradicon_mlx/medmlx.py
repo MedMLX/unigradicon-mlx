@@ -121,18 +121,21 @@ def _prepare_registration_inputs(
         if segmentation_file is not None
         else None
     )
-    moving_codes = axis_codes(moving_img.affine)
-    fixed_codes = axis_codes(fixed_img.affine)
-    if moving_codes != fixed_codes:
-        oriented_moving, moving_affine = orient(
-            moving_img.data[None], moving_img.affine, fixed_codes,
-        )
+    # World axis codes of both scans can differ after a rotation of a few degrees near
+    # 45. Match the axes of the moving scan to the closest axes of the fixed scan instead.
+    # A sheared fixed scan has no perpendicular axes, so use the closest rotation to them.
+    unit = fixed_img.affine[:3, :3] / np.linalg.norm(fixed_img.affine[:3, :3], axis=0)
+    left, _, right = np.linalg.svd(unit)
+    fixed_axes = np.eye(4, dtype=np.float64)
+    fixed_axes[:3, :3] = left @ right
+    relative = fixed_axes.T @ moving_affine
+    if axis_codes(relative) != "RAS":
+        oriented_moving, oriented_affine = orient(moving_xyz[None], relative, "RAS")
         moving_xyz = oriented_moving[0]
+        moving_affine = fixed_axes @ oriented_affine
         del oriented_moving
         if segmentation_xyz is not None:
-            oriented_seg, _ = orient(
-                segmentation_xyz[None], moving_img.affine, fixed_codes,
-            )
+            oriented_seg, _ = orient(segmentation_xyz[None], relative, "RAS")
             segmentation_xyz = oriented_seg[0]
             del oriented_seg
     segmentation_zyx = (

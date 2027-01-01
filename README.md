@@ -122,9 +122,10 @@ with load_unigradicon() as model:
 
 - **Instance optimization:** upstream refines each pair with 50 iterations by default
   (`--io_iterations 50`). This runtime skips that step, as in `--io_iterations None`.
-- **Orientation:** Both scans need a coded NIfTI sform or qform. Unlike upstream,
-  this runtime reorients the moving scan and its labels to the fixed scan’s axes
-  before registration.
+- **Orientation:** Unlike upstream, this runtime reorients the moving scan and its
+  labels to the fixed scan’s axes before registration. The unreleased development
+  version also rejects scans without a coded NIfTI sform or qform; 0.2.0 does not
+  check this.
 
 ## Use with MedMLX
 
