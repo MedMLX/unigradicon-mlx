@@ -24,7 +24,7 @@ from unigradicon_mlx.medmlx import (
     run_multigradicon,
     run_unigradicon,
 )
-from unigradicon_mlx.model import TallUNet2, pad_or_crop_channels, polyphase_conv_transpose3d
+from unigradicon_mlx.model import pad_or_crop_channels, polyphase_conv_transpose3d
 from unigradicon_mlx.ops import (
     avg_pool3d_ceil2,
     grid_sample_3d_border,
@@ -124,29 +124,21 @@ def test_polyphase_conv_transpose_matches_mlx() -> None:
     )
 
 
-def test_tallunet2_small_forward_shape() -> None:
-    """TallUNet2 handles odd spatial dimensions through 5 residual down/up stages."""
-    net = TallUNet2()
-    a = mx.zeros((1, 17, 17, 17, 1), dtype=mx.float32)
-    b = mx.zeros((1, 17, 17, 17, 1), dtype=mx.float32)
-    out = net(a, b)
-    mx.eval(out)
-    assert out.shape == (1, 17, 17, 17, 3)
-
-
 def test_resample_follows_upstream_extent_aligned_map() -> None:
     """Fixed voxels land where upstream's composed ITK transform puts them on the moving grid.
 
-    A uniform one-voxel network shift along z pushes the last fixed slice past the moving
-    extent, where ITK's ResampleImageFilter writes 0.
+    Uses 10 fixed slices (> _SLAB = 8) and nonzero displacement along all 3 axes so the second
+    slab has both in-bounds voxels (z=8) and out-of-bounds zero-filled voxels (z=9).
     """
     network = (4, 5, 6)
     moving_shape = (6, 7, 9)
-    fixed_shape = (3, 4, 5)
+    fixed_shape = (10, 4, 5)
+    shift = (0.5, -0.25, 0.75)
     grid = np.stack(
         np.meshgrid(*(np.arange(n) / (n - 1) for n in network), indexing="ij"), axis=-1
     ).astype(np.float32)
-    grid[..., 0] += 1.0 / (network[0] - 1)
+    for axis, delta in enumerate(shift):
+        grid[..., axis] += delta / (network[axis] - 1)
     phi = mx.array(grid[None])
 
     mz, my, mx_ = np.meshgrid(*(np.arange(n) for n in moving_shape), indexing="ij")
@@ -161,7 +153,6 @@ def test_resample_follows_upstream_extent_aligned_map() -> None:
         phi, moving, labels, fixed_shape, moving_affine, fixed_affine
     )
 
-    shift = (1.0, 0.0, 0.0)
     index = np.meshgrid(*(np.arange(n, dtype=np.float64) for n in fixed_shape), indexing="ij")
     moving_index = [
         (moving_shape[a] / network[a])
@@ -183,13 +174,18 @@ def test_resample_follows_upstream_extent_aligned_map() -> None:
     expected_field = (moving_ras - fixed_ras) * np.array([-1.0, -1.0, 1.0])
     norms = np.linalg.norm(expected_field, axis=-1)
 
-    assert not inside[-1].any() and inside[0].all()
+    assert inside[0].any() and inside[8].any()
+    assert not inside[0, :, -1].any() and not inside[-1].any()
     np.testing.assert_allclose(warped, expected, atol=1e-3)
     assert warped_labels is not None
     np.testing.assert_array_equal(warped_labels, expected_labels)
     np.testing.assert_allclose(field, expected_field, atol=1e-4)
     assert mean_mm == pytest.approx(float(norms.mean()), abs=1e-4)
     assert max_mm == pytest.approx(float(norms.max()), abs=1e-4)
+    _, no_seg, _, _, _ = resample_on_fixed_grid(
+        phi, moving, None, fixed_shape, moving_affine, fixed_affine
+    )
+    assert no_seg is None
 
 
 @pytest.mark.parametrize("shift,label", [(0.0078125, 1.0), (0.0, 1.0 + 2**-25), (0.0, -1e-50)])

@@ -108,16 +108,6 @@ class TallUNet2(nn.Module):
             DOWN_CHANNELS[0] + UP_CHANNELS_OUT[0], 3, kernel_size=3, stride=1, padding=1
         )
 
-    @property
-    def precision(self) -> Precision:
-        """Active precision tier (``'source-fp32'`` or ``'fast-fp16'``)."""
-        return self._precision
-
-    @property
-    def batch_norms_folded(self) -> bool:
-        """Whether eval-mode BatchNorm affine stats have been folded into ``upConvs``."""
-        return self._bn_state.folded
-
     def fold_batch_norms(self) -> None:
         """Fold eval-mode ``batchNorms`` into ``upConvs`` and cached residual scales.
 

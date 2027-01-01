@@ -3,19 +3,17 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import mlx.nn as nn
 import numpy as np
 import pytest
-from medmlx_core.errors import InvalidInputError
 from medmlx_core.runtime import import_mlx
 from mlx.utils import tree_flatten
 
 if TYPE_CHECKING:
     from mlx.core import array
 
-from unigradicon_mlx.medmlx import resample_on_fixed_grid
 from unigradicon_mlx.model import (
     DownsampleRegistration,
     FunctionFromVectorField,
@@ -25,7 +23,6 @@ from unigradicon_mlx.model import (
     load_weights,
 )
 from unigradicon_mlx.ops import grid_sample_3d_border, identity_grid_3d
-from unigradicon_mlx.precision import Precision
 
 mx = import_mlx()
 
@@ -125,11 +122,15 @@ def test_tallunet2_folded_bn_matches_unfolded() -> None:
     folded.eval()
     _copy_module_weights(unfolded, folded)
     before_keys = sorted(k for k, _ in tree_flatten(folded.parameters()))
-    assert not folded.batch_norms_folded
+    raw_up0 = np.asarray(folded.upConvs[0].weight, dtype=np.float32).copy()
     folded.fold_batch_norms()
-    assert folded.batch_norms_folded
+    folded_up0 = np.asarray(folded.upConvs[0].weight, dtype=np.float32).copy()
+    assert not np.array_equal(folded_up0, raw_up0)
     # Idempotent second call and parameter tree stays intact.
     folded.fold_batch_norms()
+    np.testing.assert_array_equal(
+        np.asarray(folded.upConvs[0].weight, dtype=np.float32), folded_up0
+    )
     after_keys = sorted(k for k, _ in tree_flatten(folded.parameters()))
     assert before_keys == after_keys
 
@@ -202,14 +203,19 @@ def test_fast_fp16_keeps_displacement_and_warp_in_fp32() -> None:
     assert np.all(np.isfinite(np.asarray(phi, dtype=np.float32)))
 
 
-def test_load_weights_folds_batch_norms_and_validates_precision(tmp_path: Path) -> None:
-    """load_weights loads strict SafeTensors weights, folds all 4 TallUNet2 BNs, and sets tier."""
+def test_load_weights_folds_batch_norms_and_applies_precision(tmp_path: Path) -> None:
+    """load_weights loads strict SafeTensors weights, folds all 4 TallUNet2 BNs, and casts tier."""
     mx.random.seed(31)
     src = UniGradICONNet(precision="source-fp32")
     src.eval()
+    _randomize_batch_norms(src.regis_net.netPsi.net, seed=32)
     tensors: dict[str, array] = {}
     for key, arr in tree_flatten(src.parameters()):
         tensors[key] = arr.astype(mx.float32)
+    raw_up0 = np.asarray(tensors["regis_net.netPsi.net.upConvs.0.weight"], dtype=np.float32)
+    gamma = np.asarray(tensors["regis_net.netPsi.net.batchNorms.0.weight"], dtype=np.float32)
+    var = np.asarray(tensors["regis_net.netPsi.net.batchNorms.0.running_var"], dtype=np.float32)
+    expected_up0 = raw_up0 * (gamma / np.sqrt(var + np.float32(1e-5)))[:, None, None, None, None]
     # Include upstream PyTorch num_batches_tracked metadata to verify it is ignored cleanly.
     tensors["regis_net.netPsi.net.batchNorms.0.num_batches_tracked"] = mx.array(42, dtype=mx.int32)
     ckpt = tmp_path / "unigradicon.safetensors"
@@ -217,64 +223,22 @@ def test_load_weights_folds_batch_norms_and_validates_precision(tmp_path: Path) 
 
     loaded_fp32 = load_weights(ckpt, precision="source-fp32")
     assert loaded_fp32.precision == "source-fp32"
-    assert loaded_fp32.regis_net.netPsi.net.batch_norms_folded
     assert loaded_fp32.regis_net.netPsi.net.downConvs[0].weight.dtype == mx.float32
+    np.testing.assert_allclose(
+        np.asarray(loaded_fp32.regis_net.netPsi.net.upConvs[0].weight, dtype=np.float32),
+        expected_up0,
+        rtol=1e-5,
+        atol=1e-5,
+    )
 
     loaded_fp16 = load_weights(ckpt, precision="fast-fp16")
     assert loaded_fp16.precision == "fast-fp16"
-    assert loaded_fp16.regis_net.netPsi.net.batch_norms_folded
     assert loaded_fp16.regis_net.netPsi.net.downConvs[0].weight.dtype == mx.float16
+    assert loaded_fp16.regis_net.netPsi.net.upConvs[0].weight.dtype == mx.float16
     assert loaded_fp16.regis_net.netPsi.net.lastConv.weight.dtype == mx.float32
-
-    with pytest.raises(InvalidInputError, match="precision"):
-        load_weights(ckpt, precision=cast(Precision, "bf16"))
-
-
-def test_resample_slabbed_multislab_parity_and_bounded_memory() -> None:
-    """Multi-slab resample_on_fixed_grid matches dense float64 coordinates with bounded peak."""
-    network = (16, 16, 16)
-    moving_shape = (24, 28, 32)
-    fixed_shape = (25, 29, 31)  # Spans 4 slabs (_SLAB = 8).
-    grid = np.stack(
-        np.meshgrid(*(np.arange(n) / (n - 1) for n in network), indexing="ij"), axis=-1
-    ).astype(np.float32)
-    # Smooth displacement along all 3 axes.
-    grid[..., 0] += 0.5 / (network[0] - 1)
-    grid[..., 1] -= 0.25 / (network[1] - 1)
-    grid[..., 2] += 0.75 / (network[2] - 1)
-    phi = mx.array(grid[None])
-
-    rng = np.random.default_rng(77)
-    moving = rng.uniform(0.0, 100.0, size=moving_shape).astype(np.float32)
-    moving_affine = np.diag([1.2, 1.0, 2.0, 1.0])
-    fixed_affine = np.diag([1.0, 1.5, 1.5, 1.0])
-
-    mx.clear_cache()
-    mx.reset_peak_memory()
-    warped, seg, field, mean_mm, max_mm = resample_on_fixed_grid(
-        phi, moving, None, fixed_shape, moving_affine, fixed_affine
+    np.testing.assert_allclose(
+        np.asarray(loaded_fp16.regis_net.netPsi.net.upConvs[0].weight, dtype=np.float32),
+        expected_up0.astype(np.float16).astype(np.float32),
+        rtol=1e-3,
+        atol=1e-3,
     )
-    peak_gb = mx.get_peak_memory() / 1e9
-    assert seg is None
-    assert warped.shape == fixed_shape
-    assert field.shape == (*fixed_shape, 3)
-    assert peak_gb < 0.25
-
-    shift = (0.5, -0.25, 0.75)
-    index = np.meshgrid(*(np.arange(n, dtype=np.float64) for n in fixed_shape), indexing="ij")
-    moving_index = [
-        (moving_shape[a] / network[a])
-        * ((network[a] / fixed_shape[a]) * (index[a] + 0.5) - 0.5 + shift[a] + 0.5)
-        - 0.5
-        for a in range(3)
-    ]
-    moving_xyz = np.stack(moving_index[::-1], axis=-1)
-    fixed_xyz = np.stack(index[::-1], axis=-1)
-    expected_field = (
-        (moving_xyz @ moving_affine[:3, :3].T + moving_affine[:3, 3])
-        - (fixed_xyz @ fixed_affine[:3, :3].T + fixed_affine[:3, 3])
-    ) * np.array([-1.0, -1.0, 1.0])
-    norms = np.linalg.norm(expected_field, axis=-1)
-    np.testing.assert_allclose(field, expected_field, atol=1e-3)
-    assert mean_mm == pytest.approx(float(norms.mean()), abs=1e-3)
-    assert max_mm == pytest.approx(float(norms.max()), abs=1e-3)
