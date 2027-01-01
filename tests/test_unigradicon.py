@@ -5,13 +5,15 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+import nibabel as nib
 import numpy as np
 import pytest
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError
 from medmlx_core.runtime import import_mlx
 from medmlx_core.transforms import orient
-from medmlx_core.volumes import read_volume, write_volume
+from medmlx_core.volumes import read_volume, save_nifti, write_volume
 from mlx import nn
+from numpy.typing import NDArray
 
 if TYPE_CHECKING:
     from mlx.core import array
@@ -38,7 +40,7 @@ def test_identity_grid_and_grid_sample_border() -> None:
     """Identity sampling reproduces the input and out-of-bounds coordinates clamp to border."""
     vol = mx.array(np.arange(24, dtype=np.float32).reshape(1, 2, 3, 4, 1))
     grid = identity_grid_3d((2, 3, 4))
-    sampled = grid_sample_3d_border(vol, grid, mode="bilinear")
+    sampled = grid_sample_3d_border(vol, grid)
     mx.eval(sampled)
     np.testing.assert_allclose(
         np.asarray(sampled, dtype=np.float32), np.asarray(vol, dtype=np.float32), atol=1e-6
@@ -46,16 +48,10 @@ def test_identity_grid_and_grid_sample_border() -> None:
 
     # Coordinate (-1, -1, -1) clamps to (0, 0, 0); (2, 2, 2) clamps to (1, 2, 3).
     far_grid = mx.array(np.array([[[[[-1.0, -1.0, -1.0], [2.0, 2.0, 2.0]]]]], dtype=np.float32))
-    clamped = grid_sample_3d_border(vol, far_grid, mode="bilinear")
+    clamped = grid_sample_3d_border(vol, far_grid)
     mx.eval(clamped)
     np.testing.assert_allclose(
         np.asarray(clamped, dtype=np.float32).ravel(), [0.0, 23.0], atol=1e-6
-    )
-
-    nearest = grid_sample_3d_border(vol, far_grid, mode="nearest")
-    mx.eval(nearest)
-    np.testing.assert_allclose(
-        np.asarray(nearest, dtype=np.float32).ravel(), [0.0, 23.0], atol=1e-6
     )
 
 
@@ -78,7 +74,7 @@ def test_avg_pool3d_ceil2_and_trilinear_ops() -> None:
     mx.eval(up)
     assert up.shape == (1, 4, 4, 4, 1)
 
-    resized = trilinear_resize_3d(x, (4, 6, 8), align_corners=True)
+    resized = trilinear_resize_3d(x, (4, 6, 8))
     mx.eval(resized)
     assert resized.shape == (1, 4, 6, 8, 2)
     np.testing.assert_allclose(np.asarray(resized, dtype=np.float32), 3.0, atol=1e-6)
@@ -344,6 +340,24 @@ def test_run_validates_inputs_before_weight_lookup(
         )
 
 
+@pytest.mark.parametrize("uncoded", ["moving", "fixed"])
+def test_registration_requires_coded_orientation(tmp_path: Path, uncoded: str) -> None:
+    data = np.arange(120, dtype=np.float32).reshape(4, 5, 6)
+    for role in ("moving", "fixed"):
+        affine = None if role == uncoded else np.eye(4)
+        save_nifti(nib.Nifti1Image(data, affine), tmp_path / f"{role}.nii")
+
+    with pytest.raises(InvalidInputError, match=f"{uncoded}_path"):
+        run_unigradicon(
+            moving_path=tmp_path / "moving.nii",
+            fixed_path=tmp_path / "fixed.nii",
+            moving_modality="ct",
+            fixed_modality="ct",
+            weights_path=tmp_path / "missing",
+            output_dir=tmp_path / "out",
+        )
+
+
 def test_unigradicon_orients_mismatched_ras_lps_before_registration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -409,3 +423,54 @@ def test_unigradicon_orients_mismatched_ras_lps_before_registration(
     details = result["details"]
     assert details["mean_displacement_mm"] == 0.0
     assert details["max_displacement_mm"] == 0.0
+
+
+@pytest.mark.parametrize(("moving", "fixed"), [
+    ((43.0, 133.0), (47.0, 137.0)),
+    ((47.0, 137.0), (43.0, 133.0)),
+    ((35.0, 95.0), (0.0, 53.1)),  # Sheared. Keeping the axis order needs the smaller turn.
+])
+def test_scans_keep_their_closest_axes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    moving: tuple[float, float], fixed: tuple[float, float],
+) -> None:
+    """World axis codes, or the axes of a sheared grid, can pair the wrong voxel axes."""
+    from unigradicon_mlx import model as icon_model
+
+    class IdentityNet(icon_model.UniGradICONNet):
+        def predict_phi(self, moving_175: array, fixed_175: array) -> array:
+            return identity_grid_3d((4, 5, 6))
+
+    def load(_path: Path, *, precision: str) -> icon_model.UniGradICONNet:
+        del precision
+        return IdentityNet()
+
+    monkeypatch.setattr(icon_model, "load_weights", load)
+    (tmp_path / "unigradicon.safetensors").touch()
+    data = np.arange(210, dtype=np.float32).reshape(5, 6, 7)
+    center = (np.array(data.shape) - 1) / 2
+    affines: list[NDArray[np.float64]] = []
+    for role, degrees in (("moving", moving), ("fixed", fixed)):
+        affine = np.eye(4, dtype=np.float64)
+        affine[0, :2], affine[1, :2] = np.cos(np.deg2rad(degrees)), np.sin(np.deg2rad(degrees))
+        # Anisotropic voxels must not change which axes are closest.
+        affine[:3, :3] @= np.diag([1.0, 3.0, 2.0])
+        affine[:3, 3] = -affine[:3, :3] @ center
+        write_volume(tmp_path / f"{role}.nii", data, affine, dtype=np.float32)
+        affines.append(affine)
+    result = run_unigradicon(
+        moving_path=tmp_path / "moving.nii",
+        fixed_path=tmp_path / "fixed.nii",
+        moving_segmentation_path=tmp_path / "moving.nii",
+        moving_modality="ct",
+        fixed_modality="ct",
+        weights_path=tmp_path,
+        output_dir=tmp_path / "out",
+    )
+    for role in ("warped_moving", "warped_segmentation"):
+        warped = read_volume(result["outputs"][role], dtype=np.float32)
+        np.testing.assert_allclose(warped.data, data, atol=1e-3)
+    voxels = np.indices(data.shape).reshape(3, -1)
+    shift = (affines[0] - affines[1]) @ np.vstack([voxels, np.ones(voxels.shape[1])])
+    farthest = float(np.linalg.norm(shift[:3], axis=0).max())
+    assert result["details"]["max_displacement_mm"] == pytest.approx(farthest, abs=2e-3)

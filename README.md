@@ -7,7 +7,7 @@ Deformable registration of 3D CT and MRI, within one modality or across CT and M
 [![PyPI](https://img.shields.io/pypi/v/unigradicon-mlx)](https://pypi.org/project/unigradicon-mlx/)
 [![Python](https://img.shields.io/pypi/pyversions/unigradicon-mlx)](https://pypi.org/project/unigradicon-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/unigradicon-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/unigradicon-mlx/blob/v0.2.0/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/unigradicon-mlx/blob/v0.2.1/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/unigradicon-mlx)
 [![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
@@ -31,10 +31,13 @@ Deformable registration of 3D CT and MRI, within one modality or across CT and M
 
 ## Install
 
+Use Python 3.13 or 3.14 on an Apple Silicon Mac with Metal. In a fresh project folder,
+create a virtual environment with [uv](https://docs.astral.sh/uv/getting-started/installation/).
+
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
-uv pip install "unigradicon-mlx>=0.2.0"
+uv pip install "unigradicon-mlx>=0.2.1"
 ```
 
 ## Run
@@ -118,18 +121,32 @@ with load_unigradicon() as model:
 ### Limits
 
 - **Instance optimization:** upstream refines each pair with 50 iterations by default
-  (`--io_iterations 50`). This runtime returns the network prediction, which matches
-  upstream `unigradicon-register --io_iterations None`.
+  (`--io_iterations 50`). This runtime skips that step, as in `--io_iterations None`.
+- **Orientation:** Unlike upstream, this runtime reorients the moving scan and its
+  labels to the fixed scan’s axes before registration. Scans without a coded NIfTI
+  sform or qform are rejected.
 
 ## Use with MedMLX
 
 Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `unigradicon` or `multigradicon` from an MCP client. Weights download on first use.
 
+For the CLI and MCP server, install the `vision` group in an isolated tool
+environment. Skip the install if you already have `medmlx[all,mcp]`.
+
 ```sh
-uv tool install --python 3.13 "medmlx[all,mcp]"
+uv tool install --python 3.13 "medmlx[vision,mcp]>=0.18.0"
+medmlx doctor unigradicon
 medmlx describe unigradicon
+```
+
+Inspect `outputs/cli-registration/warped_moving.nii.gz` and `warped_segmentation.nii.gz` over the fixed CT.
+
+```sh
+medmlx run unigradicon moving_path=moving_ct.nii.gz fixed_path=fixed_ct.nii.gz \
+  moving_modality=ct fixed_modality=ct moving_segmentation_path=moving_liver.nii.gz \
+  output_dir=outputs/cli-registration
 ```
 
 ## License
 
-[Apache-2.0](https://github.com/MedMLX/unigradicon-mlx/blob/v0.2.0/LICENSE). See [third-party notices](https://github.com/MedMLX/unigradicon-mlx/blob/v0.2.0/THIRD_PARTY_NOTICES.md). The uniGradICON and multiGradICON weights by the University of North Carolina at Chapel Hill are Apache-2.0.
+[Apache-2.0](https://github.com/MedMLX/unigradicon-mlx/blob/v0.2.1/LICENSE). See [third-party notices](https://github.com/MedMLX/unigradicon-mlx/blob/v0.2.1/THIRD_PARTY_NOTICES.md). The uniGradICON and multiGradICON weights by the University of North Carolina at Chapel Hill are Apache-2.0.
